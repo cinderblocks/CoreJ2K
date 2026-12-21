@@ -218,9 +218,6 @@ namespace CoreJ2K.j2k.codestream.reader
         /// <summary>PLT (Packet Length) marker segment data for fast packet access</summary>
         private readonly PacketLengthsData pltData;
 
-        /// <summary>Current packet index within the current tile (for PLT lookup)</summary>
-        private int currentPacketIndex;
-
         /// <summary>Whether PLT fast-path is available and should be used</summary>
         private bool usePLTFastPath;
 
@@ -249,7 +246,6 @@ namespace CoreJ2K.j2k.codestream.reader
 
             this.pltData = hd.GetPLTData();
             this.usePLTFastPath = (pltData != null && pltData.HasPacketLengths);
-            this.currentPacketIndex = 0;
 
             if (usePLTFastPath)
             {
@@ -292,8 +288,6 @@ namespace CoreJ2K.j2k.codestream.reader
             sopUsed = decSpec.sops.GetBoolTileDef(tIdx);
             pktIdx = 0;
             ephUsed = decSpec.ephs.GetBoolTileDef(tIdx);
-
-            currentPacketIndex = 0;
 
             // Update PLT fast-path availability for this tile
             usePLTFastPath = (pltData != null &&
@@ -869,31 +863,6 @@ namespace CoreJ2K.j2k.codestream.reader
             }
 
             var tIdx = src.TileIdx;
-
-            if (usePLTFastPath && !pph)  // Don't use PLT with packed packet headers
-            {
-                var pktLength = GetPacketLengthFromPLT(tIdx, currentPacketIndex);
-                if (pktLength > 0)
-                {
-                    // We have PLT data - skip packet header parsing!
-                    // We still need to update code-block info, but we can skip
-                    // the expensive tag tree parsing
-
-                    // Note: This is a simplified fast-path. Full implementation
-                    // would need to:
-                    // 1. Still read the empty packet bit
-                    // 2. Update code-block inclusion flags
-                    // 3. Use PLT length to skip to next packet
-
-                    FacilityManager.GetMsgLogger().printmsg(MsgLogger_Fields.INFO,
-                        $"Using PLT fast-path for packet {currentPacketIndex}: length={pktLength}");
-
-                    currentPacketIndex++;
-
-                    // For now, fall through to normal parsing
-                    // Full implementation would directly seek using PLT length
-                }
-            }
 
             PktHeaderBitReader bin;
             int mend, nend;
@@ -1534,24 +1503,6 @@ namespace CoreJ2K.j2k.codestream.reader
         {
             return usePLTFastPath && pltData != null &&
                    pltData.GetPacketCount(tIdx) > 0;
-        }
-
-        /// <summary>
-        /// Gets the packet length from PLT data if available.
-        /// </summary>
-        /// <param name="tileIdx">The tile index</param>
-        /// <param name="packetIndex">The packet index within the tile</param>
-        /// <returns>Packet length in bytes, or -1 if PLT data unavailable</returns>
-        private int GetPacketLengthFromPLT(int tileIdx, int packetIndex)
-        {
-            if (!usePLTFastPath || pltData == null)
-                return -1;
-
-            var packets = pltData.GetPacketEntries(tileIdx).ToList();
-            if (packetIndex < 0 || packetIndex >= packets.Count)
-                return -1;
-
-            return packets[packetIndex].PacketLength;
         }
 
         /// <summary> Try to read a SOP marker and check that its sequence number if not out

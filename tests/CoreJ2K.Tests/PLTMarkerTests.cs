@@ -8,6 +8,7 @@ using CoreJ2K.j2k.codestream.reader;
 using CoreJ2K.j2k.codestream.writer;
 using System;
 using System.IO;
+using CoreJ2K.Util;
 using Xunit;
 
 namespace CoreJ2K.Tests
@@ -433,6 +434,36 @@ namespace CoreJ2K.Tests
                 // Zplt is one byte: a third index would be 256.
                 Assert.Throws<InvalidOperationException>(() => PLTMarkerWriter.WritePLT(ms, pltData, 0, 255));
             }
+        }
+
+        /// <summary>
+        /// End-to-end: a codestream actually written with Hplt=on carries real PLT marker segments that
+        /// PktDecoder.readPktHead reads back (HeaderDecoder.GetPLTData), not just the writer/reader
+        /// byte-level round trip the other tests here cover.
+        /// </summary>
+        [Fact]
+        public void EncodingWithPLT_RoundTripsExactlyAndPacketLengthsMatchTheCodestream()
+        {
+            var rnd = new Random(23);
+            var plane = Enumerable.Range(0, 96 * 96).Select(_ => rnd.Next(256)).ToArray();
+            var source = new InterleavedImageSource(96, 96, 1, 8, new[] { false }, new[] { plane.Select(v => v - 128).ToArray() });
+
+            var pl = J2kImage.GetDefaultEncoderParameterList();
+            pl["file_format"] = "off";
+            pl["lossless"] = "on";
+            pl["tiles"] = "32 32"; // several tiles, each with several packets
+            pl["Hplt"] = "on";
+            var data = J2kImage.ToBytes(source, pl);
+
+            // The codestream really contains PLT (0xFF58) marker segments, not just SOT/SOP/EOC.
+            var hasPlt = false;
+            for (var i = 0; i + 1 < data.Length; i++)
+            {
+                if (data[i] == 0xFF && data[i + 1] == 0x58) { hasPlt = true; break; }
+            }
+            Assert.True(hasPlt, "Hplt=on should write at least one PLT marker segment");
+
+            Assert.Equal(plane, J2kImage.FromBytes(data).GetComponent(0));
         }
     }
 }

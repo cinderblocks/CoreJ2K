@@ -13,6 +13,11 @@ This file starts with 2.4.0. Earlier releases are described on the
   A decoder that trusts that bit, including CoreJ2K's own signed-aware `ImgWriterPGX`, would apply the unsigned level shift on reconstruction anyway
   and corrupt such an image by a constant offset. The high-level `J2kImage.ToBytes`/`FromBytes`/`InterleavedImage` path was unaffected: it always
   treats samples as already centred on both sides and never consulted this bit.
+- **Decoding any codestream with PLT (packet length) marker segments did unnecessary, increasingly expensive work on every single packet.** A stub
+  meant to skip packet-header parsing using the PLT-recorded lengths never actually skipped anything (it always fell through to the normal parse
+  either way), but still re-scanned and reallocated the tile's entire PLT entry list, and logged a misleading "using PLT fast-path" message, on every
+  packet. PLT markers exist to make decoding faster; this made codestreams that use them slower than ones that don't, with no benefit. Removed the
+  dead stub along with the per-tile counter it needed, which was only ever tracked for its sake.
 
 ### Changed
 
