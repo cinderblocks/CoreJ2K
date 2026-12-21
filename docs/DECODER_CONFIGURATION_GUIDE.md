@@ -205,6 +205,125 @@ var quickPreview = J2kImage.FromFile("large.jp2", config);
 .WithVerbose(false)
 ```
 
+### 8. Resource Limits
+
+A few kilobytes of JPEG 2000 can claim an image of billions of pixels. By default the decoder reads the header, works out how large
+the decoded image will be **at the requested resolution**, and refuses it with a `DecoderLimitException` *before it allocates any
+image-sized buffer* if it exceeds the limits. `DecoderLimitException` derives from `InvalidOperationException`, so existing handlers
+for malformed input keep working.
+
+| Limit | Default | Meaning |
+|-------|---------|---------|
+| `MaxPixels` | 1 Gpixel | Width x height of the decoded image at the requested resolution |
+| `MaxMemoryBytes` | 2 GiB | Estimated memory: the decoded image plus the working buffers for the largest tile |
+| `MaxTileComponents` | 4 Mi | Tiles x components declared by the codestream (sizes the decoder's per-tile tables) |
+
+Independently of these settings, tile and component counts above the maxima of ISO/IEC 15444-1 (65535 tiles, 16384 components) are
+always rejected; `DecoderLimits.None` does not relax them.
+
+```csharp
+// Strict limits for untrusted uploads (64 Mpixel, 512 MiB)
+var config = new J2KDecoderConfiguration().WithLimits(DecoderLimits.Strict);
+
+// Or tune individual limits
+var custom = new J2KDecoderConfiguration()
+    .WithLimits(DecoderLimits.Default.WithMaxPixels(100_000_000).WithMaxMemoryBytes(1L << 30));
+
+// Trusted input that really is huge: switch the configurable limits off
+var trusted = new J2KDecoderConfiguration().WithLimits(DecoderLimits.None);
+
+// Change the default for the whole process (set once at start-up)
+DecoderLimits.Default = DecoderLimits.Strict;
+
+try
+{
+    var image = J2kImage.FromBytes(data, config);
+}
+catch (DecoderLimitException e)
+{
+    Console.WriteLine($"{e.Limit}: asked for {e.Requested}, allowed {e.Allowed}");
+}
+```
+
+Limits apply to the image **as decoded**, so previews of very large images keep working: a 20000x20000 image rejected at full
+resolution decodes fine with `WithResolutionLevel(0)`. With the legacy `ParameterList` API use the `max_pixels`, `max_memory` and
+`max_tile_components` parameters.
+
+The memory figure is an approximate estimate (4 bytes per output sample for `InterleavedImage`, 1 for `DecodeToImage<T>`, plus 4 bytes
+per sample of the largest tile), not a cap on the process.
+
+### 9. Parallel Decoding
+
+Two stages dominate decode time and both split into independent pieces. Entropy decoding works on code-blocks, and the inverse
+wavelet transform works on rows and then columns. CoreJ2K runs both on several threads and produces **exactly the same output** as a
+single-threaded decode, bit for bit.
+
+It is on by default and uses up to `Environment.ProcessorCount` threads for each decode.
+
+```csharp
+// Per call
+var config = new J2KDecoderConfiguration().WithMaxDegreeOfParallelism(4);   // 1 = calling thread only
+
+// Process-wide default, e.g. a server that already decodes many images concurrently
+J2kImage.DefaultMaxDegreeOfParallelism = 1;
+```
+
+With the legacy API use the `threads` parameter. Typical results on an 8-core machine, 4096x4096 RGB, speed-up of 8 threads over 1:
+
+| Stream | Speed-up |
+|--------|----------|
+| Lossless, single tile | about 4.6x |
+| Lossless, 1024x1024 tiles | about 4.1x |
+| Lossless, 128x128 tiles | about 2.2x |
+| Lossy 9/7, 3 bpp | about 3.6x |
+| Lossy 9/7, 1 bpp | about 2.7x |
+
+Very small tiles give each worker little to do, and at low lossy bit rates the remaining serial steps (colour transform and copying
+the result out) take a larger share. Work below a size threshold stays on the calling thread, so thumbnails and small images pay
+nothing.
+
+The inverse wavelet transform also processes columns in cache-friendly blocks, which makes decoding faster even on one thread (a
+4096x4096 lossy decode at 1 bpp went from about 2.0 s to 1.1 s). The custom-kernel (ATK) and mixed-filter fallback paths of the transform
+still run on one thread.
+
+If your application already runs many decodes in parallel, set the default to 1 (or a small number) so they do not compete for cores.
+
+### 10. Cancellation
+
+A decode can be cancelled part-way through. Cancellation is cooperative: the decoder checks the token for every packet, code-block,
+wavelet level, tile and every few rows of output, so once decoding is under way a cancelled decode stops within a few milliseconds, even
+on a very large image, and throws `OperationCanceledException`. The one stretch without a check is the very start: copying the input and
+reading the headers, which takes tens of milliseconds for a file of tens of megabytes. Cancelling leaves nothing behind that could affect
+the next decode.
+
+```csharp
+using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+
+// Synchronous overloads that take a token
+var image = J2kImage.FromBytes(data, parameters: null, cts.Token);
+var result = J2kImage.DecodeBytes(data, parameters: null, cts.Token);
+var bitmap = J2kImage.DecodeToImage<SKBitmap>(data, parameters: null, cts.Token);
+
+// Or carry the token in the configuration; every decode method that takes a configuration then observes it
+var config = new J2KDecoderConfiguration().WithCancellationToken(cts.Token);
+var decoded = J2kImage.DecodeBytes(data, config);
+
+// Async methods observe their own token for the whole decode, not only before it starts
+try
+{
+    var asyncResult = await J2kImage.DecodeBytesAsync(data, config, cts.Token);
+}
+catch (OperationCanceledException)
+{
+    // the task is in the Canceled state
+}
+```
+
+If a configuration carries a token *and* an async method is given one, cancelling either stops the decode. Cancelling mid-decode does not
+corrupt shared state: the next decode, on the same or another thread, produces the same output as if it had never happened.
+
+Encoding is cancellable too; see the [encoder guide](ENCODER_CONFIGURATION_GUIDE.md#10-cancellation).
+
 ## Complete Examples
 
 ### Example 1: Thumbnail Generation
@@ -391,6 +510,9 @@ Main configuration class with fluent API for decoding.
 - `WithParsingMode(bool parsingMode)` - Use parsing vs truncate mode
 - `WithProgressiveDecoding()` - Enable progressive parsing mode
 - `WithVerbose(bool verbose)` - Control verbose output
+- `WithCancellationToken(CancellationToken token)` - Cancels decodes started with this configuration
+- `WithLimits(DecoderLimits limits)` - Resource limits for this decode (`DecoderLimits.Strict`, `None`, or a tuned copy)
+- `WithMaxDegreeOfParallelism(int threads)` - Threads used to decode code-blocks (1 = single-threaded)
 - `WithQuitConditions(Action<QuitConditions>)` - Configure early termination
 - `WithComponentTransform(Action<ComponentTransformSettings>)` - Configure component transform
 - `Validate()` - Returns list of validation errors
@@ -403,6 +525,9 @@ Main configuration class with fluent API for decoding.
 - `UseColorSpace` - Get/set color space usage
 - `ParsingMode` - Get/set parsing mode
 - `Verbose` - Get/set verbose output
+- `CancellationToken` - Get/set the cancellation token (default `CancellationToken.None`)
+- `Limits` - Get/set resource limits (`null` = `DecoderLimits.Default`)
+- `MaxDegreeOfParallelism` - Get/set thread count (0 = `J2kImage.DefaultMaxDegreeOfParallelism`)
 - `QuitConditions` - Access quit conditions config
 - `ComponentTransform` - Access component transform settings
 - `IsValid` - Check if configuration is valid

@@ -210,12 +210,218 @@ byte[] data = J2kImage.ToBytes(image, config);
 
 ```csharp
 var roiConfig = new ROIConfiguration()
-    .AddRectangle(0, 100, 100, 400, 300);
+    .AddRectangle(-1, 100, 100, 400, 300);  // -1: all components
 
 var config = new J2KEncoderConfiguration()
     .WithQuality(0.5)
     .WithROI(roiConfig);
 ```
+
+### 10. Hard size limit
+
+`WithMaxBytes` limits the size of the **complete output**. With the file format on, the JP2 boxes (and any metadata) count toward the
+limit; the encoder keeps as much of the image as fits and never writes more than the limit.
+
+```csharp
+var config = new J2KEncoderConfiguration()
+    .WithMaxBytes(11820)
+    .WithFileFormat(true);
+
+byte[] jp2 = J2kImage.ToBytes(image, config);   // jp2.Length <= 11820
+```
+
+- The limit replaces the target bitrate. (A bitrate limits the codestream only, in whole bytes of `rate × pixels / 8`, so a JP2 made
+  with one comes out larger than the figure by the size of the boxes.)
+- It uses a single quality layer and sets that up for you. Setting `Alayers` to anything but `sl` is an error.
+- It cannot be combined with lossless coding, PLT markers (`Hplt`), tile-parts or packed packet headers, because those are sized
+  after the layers are built. TLM markers (`Htlm`) are fine.
+- If the limit cannot hold even the headers, the encode throws an `ArgumentException`.
+- Expect the output to fall short of the limit by up to a few hundred bytes: the encoder stops at the last coding pass that fits.
+
+Pair it with ROI to spend a small budget on the part of the image that matters:
+
+```csharp
+var config = new J2KEncoderConfiguration()
+    .WithMaxBytes(12000)
+    .WithROI(new ROIConfiguration().AddRectangle(-1, 100, 100, 240, 320).SetStartLevel(4));
+```
+
+### 11. Distortion Weights
+
+The rate allocator decides what to keep by how much each coding pass reduces distortion per byte. `DistortionWeights` scale the
+distortion of code-blocks by component, resolution level and subband, so the bytes go where you want them.
+
+```csharp
+using CoreJ2K.j2k.encoder;
+
+var weights = new DistortionWeights()
+    .ForComponent(0, 1.25)                    // luma (Y) after the colour transform
+    .Add(0.8, component: 1)                   // chroma
+    .Add(0.8, component: 2)
+    .Add(1.2, resolution: 0, subband: WaveletSubband.LL);
+
+var config = new J2KEncoderConfiguration()
+    .WithMaxBytes(12000)
+    .WithDistortionWeights(weights);
+```
+
+- A weight above 1 spends more on the matching code-blocks, at the expense of the rest; below 1, the opposite. Weights only matter
+  when the encoder has to choose, which is to say at a rate or byte limit; they run from 1/16 to 16.
+- A code-block gets the **product** of every rule that matches it, and 1 if none does. `Add(weight, component, resolution, subband)`
+  leaves out any condition you do not want (`-1` or `null` is "any").
+- Components are numbered **after** the colour transform, which is on by default for three components: 0 is luma, 1 and 2 are chroma.
+- Resolution level 0 is the lowest (it holds the LL band); the highest is the finest detail. HL, LH and HH bands start at level 1.
+- Nothing in the codestream records the weights; any decoder reads the result. They combine with ROI and with a byte limit.
+- A rule that names a component or level the image does not have is an error.
+- In a `ParameterList`, the option is `Dweights`, for example `pl["Dweights"] = "1.25:c0 0.8:c1 0.8:c2"`.
+
+### 12. Small portraits under a size limit
+
+`ForPortrait(maxBytes, face)` sets up the encode for a face image that has to fit a fixed budget, such as an identity card:
+
+```csharp
+using CoreJ2K.j2k.roi;
+
+var face = ROIMask.FromConvexHull(width, height, landmarks);
+
+var config = new CompleteEncoderConfigurationBuilder()
+    .ForPortrait(12000, face)      // face is optional
+    .Build();
+
+byte[] jp2 = J2kImage.ToBytes(image, config);
+```
+
+`CompleteConfigurationPresets.Portrait(12000, face)` is the same thing. The recipe:
+
+| Setting | Value |
+|---------|-------|
+| Output | JP2, at most `maxBytes` including the boxes (see section 10) |
+| Tiles, quality layers | One tile, one layer |
+| Transform | Colour transform (ICT) with the irreversible 9/7 wavelet, five decomposition levels |
+| Quantization | Expounded, base step 1/128, two guard bits |
+| Code-blocks, progression | 64×64, layer-resolution-component-position |
+| Distortion weights | 1.25 on luma (component 0), every subband |
+| Face (when given) | Maxshift ROI on every component, start level 4, no block alignment |
+
+The preset replaces the quantization, wavelet, progression, tile, code-block, entropy-coding, error-resilience and distortion-weight
+settings, the rate and the file-format choice, wherever they were set before, so call it first and adjust afterwards. It leaves a region
+of interest set earlier alone when no `face` is given. `WithMaxBytes` after the preset changes the limit.
+
+### 13. Cancellation
+
+An encode can be cancelled part-way through. Cancellation is cooperative: the encoder checks the token for every code-block it
+transforms and codes, every packet it writes, every few rows of the wavelet transform, and during the rate-allocation search, so a
+cancelled encode stops within a few milliseconds, even for a very large image, and throws `OperationCanceledException`. Cancelling
+leaves nothing behind that could affect the next encode, and nothing is written to the output stream.
+
+```csharp
+using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+// Overloads that take a token
+byte[] data = J2kImage.ToBytes(imageSource, parameters: null, cts.Token);
+J2kImage.WriteTo(outputStream, imageSource, parameters: null, cts.Token);
+
+// Or carry the token in the configuration; every method that takes a configuration then observes it
+var config = new J2KEncoderConfiguration()
+    .WithQuality(0.8)
+    .WithCancellationToken(cts.Token);
+byte[] viaConfig = J2kImage.ToBytes(imageSource, config);
+
+// The builder takes a token per call and/or from WithCancellationToken
+var builder = new CompleteEncoderConfigurationBuilder().ForWeb();
+byte[] built = builder.Encode(imageSource, cts.Token);
+
+// Async methods observe their token for the whole encode, not only before it starts
+try
+{
+    byte[] asyncData = await J2kImage.ToBytesAsync(imageSource, config, cts.Token);
+}
+catch (OperationCanceledException)
+{
+    // the task is in the Canceled state
+}
+```
+
+If a configuration (or builder) carries a token *and* an async method is given one, cancelling either stops the encode. As with any
+other failure, a cancelled encode leaves the image source open; the encoder only closes it after a successful encode.
+
+### 14. Parallel Encoding
+
+Most of an encode is coding code-blocks: the MQ coding passes and rate-distortion statistics for every block, and every block is
+independent. CoreJ2K codes batches of code-blocks on several threads, while a producer thread reads the source and pulls the next
+batch ahead, so reading rows, the wavelet transform and quantisation overlap with the coding. The forward wavelet transform also
+splits its row and column passes across threads and processes columns in cache-friendly blocks. Rate allocation then builds the
+packets of each layer on several threads, one precinct per task, and the final packets are built ahead in the same way and written in order.
+All of this leaves the encoded bytes **exactly the same** as a single-threaded encode, whatever the thread count.
+
+It is on by default and uses up to `Environment.ProcessorCount` threads. Work below a size threshold stays on the calling thread, so
+thumbnails and small images pay nothing.
+
+```csharp
+// Per call
+var config = new J2KEncoderConfiguration().WithQuality(0.8).WithMaxDegreeOfParallelism(4);   // 1 = calling thread only
+
+// Process-wide default (shared with decoding), e.g. a server that already encodes many images concurrently
+J2kImage.DefaultMaxDegreeOfParallelism = 1;
+```
+
+With the legacy API use the `threads` parameter.
+
+**What to expect.** Typical results on an 8-core machine, 4096x4096 RGB, speed-up of 8 threads over 1:
+
+| Encode | Speed-up |
+|--------|----------|
+| Lossless, single tile | about 4.5x |
+| Lossless, 1024x1024 tiles | about 4.2x |
+| Lossless, 128x128 tiles | about 2.4x |
+| Lossy 9/7, 1 bpp or 3 bpp | about 4.4x to 4.5x |
+| 1024x1024 image | about 4.3x |
+| 256x256 image | about 3.5x |
+
+Small tiles give each batch little work. Rate allocation and packet writing together were about 10% of a lossless encode (under 5% of a
+lossy one). Building packets in parallel, and no longer copying packet bodies just to measure them, cuts that to about a quarter
+(single-threaded the saving is about half; the rest comes from the extra threads). Two things limit it: a packet is built by one thread, so an
+image with a few very large packets (no precincts) gains less than one with many, and the encoded bytes are still written to the
+output by one thread. Together with the serial reading of the source that keeps the ratio below the core count. Decoding is parallel in the same way; see the [decoder guide](DECODER_CONFIGURATION_GUIDE.md#9-parallel-decoding).
+
+### 15. Reporting what an encode kept
+
+`WithTelemetry(callback)` gives you the numbers the rate allocator worked with, for accounting outside the codec, such as how much of
+a size-limited file went to a face region.
+
+```csharp
+EncodeTelemetry? report = null;
+
+var config = new CompleteEncoderConfigurationBuilder()
+    .ForPortrait(12000, face)
+    .WithTelemetry(t => report = t)
+    .Build();
+
+byte[] jp2 = J2kImage.ToBytes(image, config);
+
+// Coded bytes in blocks that hold face coefficients, in the passes that code only face bit-planes
+var faceBytes = report!.CodeBlocks
+    .Where(b => b.RoiCoefficients > 0 && b.RoiPasses > 0)
+    .Sum(b => b.PassEndBytes[Math.Min(b.RoiPasses, b.PassesIncluded) - 1]);
+```
+
+The callback is called once, on the encoding thread, after the output has passed the size checks. A failed encode does not call it. Without
+a callback nothing is collected and the output is the same.
+
+- **Per code-block, per quality layer** (`report.CodeBlocks`, in the order the packets were written): tile, component, resolution level, subband,
+  the block's place in the subband (`X`, `Y`, `Width`, `Height`, and the subband's size), the passes and bytes kept
+  (`PassesIncluded`, `BytesInLayer`, `PassEndBytes` for the end of every kept pass), the bit-planes it skipped (`MissingMsbs`), and the
+  distortion the kept passes remove. With a single layer, which a byte limit gives you, "in layer" and cumulative are the same.
+- **Region of interest**: `RoiCoefficients` is how many of the block's coefficients are inside a Maxshift region, and `RoiPasses` how many
+  of its leading passes code only region bit-planes (those bytes are the ones the region has before any background is coded).
+- **Distortion** is in the allocator's units: the squared error removed, in the quantizer's step-normalised domain, times `DistortionScale`,
+  which is the product of the block's distortion weights and the Maxshift scale of a block coded wholly as ROI. `UnscaledDistortionReduction`
+  divides it out.
+- **Bytes of each part**: `HeaderBytes` (main and tile-part headers), `PacketHeaderBytes` (SOP and EPH markers included), `PacketBodyBytes`,
+  `EndOfCodestreamBytes`, and `ContainerBytes` for the JP2 boxes. Each is counted where it is written, not by subtraction, so
+  `HeaderBytes + PacketHeaderBytes + PacketBodyBytes + EndOfCodestreamBytes == CodestreamBytes` and `TotalBytes` is the length of the output.
+- Telemetry cannot be combined with tile-parts or packed packet headers (they rewrite the codestream after the packets are written).
+  In a `ParameterList` the callback is the `TelemetryCallback` property, not a string option.
 
 ## Complete Examples
 
@@ -313,7 +519,7 @@ byte[] webData = J2kImage.ToBytes(webImage, config);
 
 ```csharp
 var roiConfig = new ROIConfiguration()
-    .AddRectangle(0, 500, 500, 1000, 1000);  // Important region
+    .AddRectangle(-1, 500, 500, 1000, 1000);  // Important region, all components
 
 var config = new J2KEncoderConfiguration()
     .WithQuality(0.95)
@@ -406,6 +612,10 @@ Main configuration class with fluent API.
 - `WithEntropyCoding(Action<EntropyCodingConfiguration>)` - Configure entropy coding
 - `WithErrorResilience(Action<ErrorResilienceConfiguration>)` - Configure error resilience
 - `WithROI(ROIConfiguration)` - Configure region of interest
+- `WithMaxBytes(int)` - Hard limit on the size of the complete output, JP2 boxes included
+- `WithDistortionWeights(DistortionWeights)` - Weight the rate allocator's choices by component, resolution and subband
+- `WithCancellationToken(CancellationToken)` - Cancels encodes started with this configuration
+- `WithMaxDegreeOfParallelism(int threads)` - Threads used to encode (1 = single-threaded)
 - `Validate()` - Returns list of validation errors
 - `ToParameterList()` - Converts to legacy ParameterList (for internal use)
 
@@ -413,6 +623,8 @@ Main configuration class with fluent API.
 - `TargetBitrate` - Get/set target bitrate
 - `Lossless` - Get/set lossless mode
 - `UseFileFormat` - Get/set file format usage
+- `CancellationToken` - Get/set the cancellation token (default `CancellationToken.None`)
+- `MaxDegreeOfParallelism` - Get/set thread count (0 = `J2kImage.DefaultMaxDegreeOfParallelism`)
 - `Tiles` - Access tile configuration
 - `Wavelet` - Access wavelet configuration
 - `Quantization` - Access quantization configuration
