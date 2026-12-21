@@ -33,5 +33,28 @@ namespace CoreJ2K.Tests.Conformance
 
             Assert.Equal(plane, J2kImage.FromBytes(patched).GetComponent(0));
         }
+
+        /// <summary>
+        /// A component the source reports as originally signed (<see cref="BlkImgDataSrc.IsOrigSigned"/>, e.g. a
+        /// signed PGX or a caller-built <see cref="InterleavedImageSource"/>) must have its Ssiz signed bit set,
+        /// so a decoder knows not to apply the unsigned DC level shift when reconstructing the samples.
+        /// </summary>
+        [Fact]
+        public void SignedComponent_SetsSsizSignedBit()
+        {
+            var rnd = new Random(11);
+            // Signed, already-centred samples: no unsigned DC level shift is applied by the reader.
+            var plane = Enumerable.Range(0, 16 * 16).Select(_ => rnd.Next(-128, 128)).ToArray();
+            var source = new InterleavedImageSource(16, 16, 1, 8, new[] { true }, new[] { plane });
+            var data = J2kImage.ToBytes(source, new J2KEncoderConfiguration().WithLossless().ToParameterList());
+
+            int start;
+            for (start = 0; start + 3 < data.Length; start++)
+                if (data[start] == 0xFF && data[start + 1] == 0x4F && data[start + 2] == 0xFF && data[start + 3] == 0x51) break;
+            var siz = start + 2;
+            var ssiz = data[siz + 40]; // Ssiz of component 0, see SIZMarkerWriter.Write
+
+            Assert.NotEqual(0, ssiz & 0x80);
+        }
     }
 }

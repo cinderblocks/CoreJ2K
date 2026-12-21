@@ -3,6 +3,23 @@
 This file starts with 2.4.0. Earlier releases are described on the
 [GitHub releases page](https://github.com/cinderblocks/CoreJ2K/releases).
 
+## Unreleased
+
+### Fixed
+
+- **Encoding a signed-source component always wrote it as unsigned in the SIZ marker.** `BlkImgDataSrc.IsOrigSigned` is how a reader (a signed PGX,
+  for instance) or a caller-built `InterleavedImageSource` (`sgnd: true`) tells the encoder a component's samples are already centred and need no
+  further DC level shift. The flag was read correctly for the Part 2 CBD marker but hardcoded to `false` for the SIZ marker every codestream carries.
+  A decoder that trusts that bit, including CoreJ2K's own signed-aware `ImgWriterPGX`, would apply the unsigned level shift on reconstruction anyway
+  and corrupt such an image by a constant offset. The high-level `J2kImage.ToBytes`/`FromBytes`/`InterleavedImage` path was unaffected: it always
+  treats samples as already centred on both sides and never consulted this bit.
+
+### Changed
+
+- Nullable-reference annotations were extended to the Skia, Avalonia, Pfim, Windows and ImageSharp adapters (optional parameters, buffers and
+  fields) and to the test/demo code that passes them intentional nulls. No behaviour change; this only affects callers who build against CoreJ2K
+  with nullable reference types enabled.
+
 ## 2.4.2
 
 ### Fixed

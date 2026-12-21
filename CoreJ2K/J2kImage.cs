@@ -1031,7 +1031,7 @@ namespace CoreJ2K
                 }
 
                 // **** HeaderEncoder ****
-                var imsigned = Enumerable.Repeat(false, ncomp).ToArray();   // TODO Consider supporting signed components.
+                var imsigned = Enumerable.Range(0, ncomp).Select(imgsrc.IsOrigSigned).ToArray();
                 var headenc = new HeaderEncoder(imgsrc, imsigned, dwt, imgtiler, encSpec, rois, ralloc, pl);
                 if (headenc.IsTLMEnabled && (pktspertp > 0 || pphTile || pphMain))
                 {
