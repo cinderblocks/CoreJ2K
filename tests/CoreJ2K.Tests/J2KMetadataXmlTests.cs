@@ -84,6 +84,70 @@ namespace CoreJ2K.Tests
         }
 
         [Fact]
+        public void RoundTrip_ReaderRequirementsPaletteChannelsMappingRegistrationAndIcc_Preserved()
+        {
+            // These seven sections were written by ToXml but never read back by FromXml: the serializer's
+            // own doc comment promises "metadata ... round-trips cleanly through FromXml", which was false
+            // for all of them (and Palette didn't even write its entries, only the structural fields).
+            var md = new J2KMetadata();
+
+            md.ReaderRequirements = new ReaderRequirementsBox { IsJp2Compatible = true };
+            md.ReaderRequirements.StandardFeatures.Add(ReaderRequirementsBox.FEATURE_LOSSLESS);
+            var vendorFeature = Guid.NewGuid();
+            md.ReaderRequirements.VendorFeatures.Add(vendorFeature);
+
+            md.SetPalette(2, 3, new short[] { 7, 7, 7 }, new[] { new[] { 10, 20, 30 }, new[] { 40, 50, 60 } });
+
+            md.SetIccProfile(new byte[] { 1, 2, 3, 4, 5 });
+
+            md.ChannelDefinitions = new ChannelDefinitionData();
+            md.ChannelDefinitions.AddChannel(0, ChannelType.Color, 1);
+            md.ChannelDefinitions.AddOpacityChannel(1);
+
+            md.ComponentMapping = new ComponentMappingData();
+            md.ComponentMapping.AddMapping(0, mappingType: 1, paletteColumn: 2);
+
+            md.SetComponentRegistration(2, new[] { 100, 200 }, new[] { 300, 400 });
+
+            var xml = J2KMetadataXml.ToXml(md);
+            var rt = J2KMetadataXml.FromXml(xml);
+
+            Assert.NotNull(rt.ReaderRequirements);
+            Assert.True(rt.ReaderRequirements!.IsJp2Compatible);
+            Assert.Contains(ReaderRequirementsBox.FEATURE_LOSSLESS, rt.ReaderRequirements.StandardFeatures);
+            Assert.Contains(vendorFeature, rt.ReaderRequirements.VendorFeatures);
+
+            Assert.NotNull(rt.Palette);
+            Assert.Equal(2, rt.Palette!.NumEntries);
+            Assert.Equal(3, rt.Palette.NumColumns);
+            Assert.Equal(new short[] { 7, 7, 7 }, rt.Palette.BitDepths);
+            Assert.Equal(new[] { 10, 20, 30 }, rt.Palette.Entries![0]);
+            Assert.Equal(new[] { 40, 50, 60 }, rt.Palette.Entries[1]);
+
+            Assert.NotNull(rt.IccProfile);
+            Assert.Equal(new byte[] { 1, 2, 3, 4, 5 }, rt.IccProfile!.ProfileBytes);
+
+            Assert.NotNull(rt.ChannelDefinitions);
+            Assert.Equal(2, rt.ChannelDefinitions!.Channels.Count);
+            Assert.Equal(ChannelType.Color, rt.ChannelDefinitions.Channels[0].ChannelType);
+            Assert.Equal(1, rt.ChannelDefinitions.Channels[0].Association);
+            Assert.Equal(ChannelType.Opacity, rt.ChannelDefinitions.Channels[1].ChannelType);
+
+            Assert.NotNull(rt.ComponentMapping);
+            var mapping = Assert.Single(rt.ComponentMapping!.Mappings);
+            Assert.Equal((ushort)0, mapping.ComponentIndex);
+            Assert.Equal((byte)1, mapping.MappingType);
+            Assert.Equal((byte)2, mapping.PaletteColumn);
+
+            Assert.NotNull(rt.ComponentRegistration);
+            Assert.Equal(2, rt.ComponentRegistration!.NumComponents);
+            Assert.Equal(100, rt.ComponentRegistration.GetHorizontalOffset(0));
+            Assert.Equal(300, rt.ComponentRegistration.GetVerticalOffset(0));
+            Assert.Equal(200, rt.ComponentRegistration.GetHorizontalOffset(1));
+            Assert.Equal(400, rt.ComponentRegistration.GetVerticalOffset(1));
+        }
+
+        [Fact]
         public void FromXml_RejectsInvalidRoot()
         {
             Assert.Throws<System.IO.InvalidDataException>(() =>

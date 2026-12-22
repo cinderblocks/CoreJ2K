@@ -14,6 +14,10 @@ This file starts with 2.4.0. Earlier releases are described on the
 - **Codestream comments (COM markers) are now surfaced on decode.** `J2KMetadata.CodestreamComments` (and `GetMainHeaderComments`/`GetTileComments`)
   are populated from COM marker segments found while decoding, main header and tile-part headers alike. Writing them with the classic `HCOM`
   option already worked; the marker was parsed internally but never reached the metadata the caller gets back from `FromStream`/`FromBytes`.
+- **The Part 14 (JPXML) XML metadata representation now actually round-trips what it claims to.** `J2KMetadataXml.FromXml` now reads back Reader
+  Requirements, palette (including the entry/lookup-table values themselves, not just the structural fields), ICC profile, channel definitions,
+  component mapping and component registration — all seven were written by `ToXml` but silently dropped on the way back in, despite the type's own
+  doc comment promising metadata "round-trips cleanly through `FromXml`".
 
 ### Fixed
 

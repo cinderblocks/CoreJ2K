@@ -144,6 +144,25 @@ namespace CoreJ2K.j2k.fileformat.metadata
                 }
             }
 
+            var rr = root.Element(Ns + "ReaderRequirements");
+            if (rr != null)
+            {
+                md.ReaderRequirements = new ReaderRequirementsBox
+                {
+                    IsJp2Compatible = (bool?)rr.Attribute("jp2Compatible") == true
+                };
+                foreach (var f in rr.Elements(Ns + "StandardFeature"))
+                {
+                    var number = (int?)f.Attribute("number");
+                    if (number.HasValue) md.ReaderRequirements.StandardFeatures.Add((ushort)number.Value);
+                }
+                foreach (var f in rr.Elements(Ns + "VendorFeature"))
+                {
+                    var vendorUuid = (string?)f.Attribute("uuid");
+                    if (vendorUuid != null && Guid.TryParse(vendorUuid, out var vg)) md.ReaderRequirements.VendorFeatures.Add(vg);
+                }
+            }
+
             foreach (var ipr in root.Elements(Ns + "IntellectualPropertyRights"))
             {
                 var binary = (bool?)ipr.Attribute("binary") == true;
@@ -177,6 +196,78 @@ namespace CoreJ2K.j2k.fileformat.metadata
                 var dispV = (double?)resolution.Attribute("displayVerticalDpi");
                 if (capH.HasValue && capV.HasValue) md.SetResolutionDpi(capH.Value, capV.Value, true);
                 if (dispH.HasValue && dispV.HasValue) md.SetResolutionDpi(dispH.Value, dispV.Value, false);
+            }
+
+            var palette = root.Element(Ns + "Palette");
+            if (palette != null)
+            {
+                var numEntries = (int?)palette.Attribute("numEntries") ?? 0;
+                var numColumns = (int?)palette.Attribute("numColumns") ?? 0;
+                var bitDepthsAttr = (string?)palette.Attribute("bitDepths");
+                var bitDepths = !string.IsNullOrEmpty(bitDepthsAttr)
+                    ? bitDepthsAttr.Split(',').Select(s => short.Parse(s, CultureInfo.InvariantCulture)).ToArray()
+                    : new short[numColumns];
+                var entries = palette.Elements(Ns + "Entry")
+                    .Select(e => ((string?)e.Attribute("values") ?? string.Empty) is { Length: > 0 } v
+                        ? v.Split(',').Select(s => int.Parse(s, CultureInfo.InvariantCulture)).ToArray()
+                        : Array.Empty<int>())
+                    .ToArray();
+                md.SetPalette(numEntries, numColumns, bitDepths, entries);
+            }
+
+            var bpc = root.Element(Ns + "BitsPerComponent");
+            if (bpc != null)
+            {
+                var valuesAttr = (string?)bpc.Attribute("values");
+                md.BitsPerComponent = new BitsPerComponentData
+                {
+                    ComponentBitDepths = !string.IsNullOrEmpty(valuesAttr)
+                        ? valuesAttr.Split(',').Select(s => byte.Parse(s, CultureInfo.InvariantCulture)).ToArray()
+                        : Array.Empty<byte>()
+                };
+            }
+
+            var cdef = root.Element(Ns + "ChannelDefinitions");
+            if (cdef != null)
+            {
+                md.ChannelDefinitions = new ChannelDefinitionData();
+                foreach (var ch in cdef.Elements(Ns + "Channel"))
+                {
+                    var index = (int?)ch.Attribute("index") ?? 0;
+                    var type = (ushort)((int?)ch.Attribute("type") ?? 0);
+                    var association = (int?)ch.Attribute("association") ?? 0;
+                    md.ChannelDefinitions.AddChannel(index, (ChannelType)type, association);
+                }
+            }
+
+            var cmap = root.Element(Ns + "ComponentMapping");
+            if (cmap != null)
+            {
+                md.ComponentMapping = new ComponentMappingData();
+                foreach (var map in cmap.Elements(Ns + "Map"))
+                {
+                    var componentIndex = (int?)map.Attribute("componentIndex") ?? 0;
+                    var mappingType = (int?)map.Attribute("mappingType") ?? 0;
+                    var paletteColumn = (int?)map.Attribute("paletteColumn") ?? 0;
+                    md.ComponentMapping.AddMapping((ushort)componentIndex, (byte)mappingType, (byte)paletteColumn);
+                }
+            }
+
+            var crg = root.Element(Ns + "ComponentRegistration");
+            if (crg != null)
+            {
+                var numComponents = (int?)crg.Attribute("numComponents") ?? 0;
+                var hAttr = (string?)crg.Attribute("horizontalOffsets");
+                var vAttr = (string?)crg.Attribute("verticalOffsets");
+                var hOffsets = !string.IsNullOrEmpty(hAttr) ? hAttr.Split(',').Select(s => int.Parse(s, CultureInfo.InvariantCulture)).ToArray() : null;
+                var vOffsets = !string.IsNullOrEmpty(vAttr) ? vAttr.Split(',').Select(s => int.Parse(s, CultureInfo.InvariantCulture)).ToArray() : null;
+                md.SetComponentRegistration(numComponents, hOffsets, vOffsets);
+            }
+
+            var icc = root.Element(Ns + "IccProfile");
+            if (icc != null)
+            {
+                md.IccProfile = new CoreJ2K.Color.ICC.ICCProfileData(DecodeBytes(icc.Value));
             }
 
             foreach (var cm in root.Elements(Ns + "CodestreamComment"))
@@ -295,6 +386,14 @@ namespace CoreJ2K.j2k.fileformat.metadata
                 if (m.Palette.BitDepths != null)
                     palette.Add(new XAttribute("bitDepths",
                         string.Join(",", m.Palette.BitDepths.Select(b => b.ToString(CultureInfo.InvariantCulture)))));
+                if (m.Palette.Entries != null)
+                {
+                    foreach (var row in m.Palette.Entries)
+                    {
+                        palette.Add(new XElement(Ns + "Entry",
+                            new XAttribute("values", string.Join(",", row.Select(v => v.ToString(CultureInfo.InvariantCulture))))));
+                    }
+                }
                 root.Add(palette);
             }
 
