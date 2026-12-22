@@ -4,9 +4,12 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using CoreJ2K;
+using CoreJ2K.j2k.codestream;
 using CoreJ2K.j2k.codestream.reader;
 using CoreJ2K.j2k.util;
+using CoreJ2K.Util;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -321,21 +324,46 @@ namespace CoreJ2K.Tests
         }
 
         /// <summary>
-        /// Helper method to create a FileBitstreamReaderAgent from a stream.
-        /// This is a simplified version - in real code you'd need proper initialization.
+        /// Helper method to create a FileBitstreamReaderAgent from a raw codestream (no JP2 wrapper) stream,
+        /// the same way J2kImage's own decode chain builds one.
         /// </summary>
-        private FileBitstreamReaderAgent CreateBitstreamReader(Stream stream)
+        private static FileBitstreamReaderAgent CreateBitstreamReader(Stream stream, ParameterList? pl = null)
         {
-            // This is a placeholder - actual implementation would need:
-            // 1. Parse JP2 file format to get codestream
-            // 2. Create HeaderDecoder
-            // 3. Create DecoderSpecs
-            // 4. Initialize FileBitstreamReaderAgent
-            
-            // For now, we'll note that proper initialization is needed
-            throw new NotImplementedException(
-                "Test helper needs proper J2K decoding setup. " +
-                "See J2kImage.FromStream() for reference implementation.");
+            var inStream = new ISRandomAccessIO(stream);
+            pl ??= J2kImage.GetDefaultDecoderParameterList();
+            var hi = new HeaderInfo();
+            var hd = new HeaderDecoder(inStream, pl, hi);
+            var breader = BitstreamReaderAgent.createInstance(inStream, hd, pl, hd.DecoderSpecs, false, hi);
+            return (FileBitstreamReaderAgent)breader;
+        }
+
+        /// <summary>
+        /// SeekToTile must report whether SetTile actually used the TLM fast path, not merely whether it was
+        /// eligible to try: with parsing turned off (isTruncMode), SetTile's TLM branch is gated off entirely
+        /// and it always takes the sequential path, even though TLM data is present and valid.
+        /// </summary>
+        [Fact]
+        public void SeekToTile_ReportsSequentialPath_WhenTruncationModePreventsTheFastPath()
+        {
+            var rnd = new Random(17);
+            var comps = new[] { Enumerable.Range(0, 260 * 200).Select(_ => rnd.Next(256) - 128).ToArray() };
+            var pl = J2kImage.GetDefaultEncoderParameterList();
+            pl["file_format"] = "off";
+            pl["lossless"] = "on";
+            pl["tiles"] = "100 90"; // 3x3 = 9 tiles
+            pl["Htlm"] = "on";
+            var source = new InterleavedImageSource(260, 200, 1, 8, new[] { false }, comps);
+            var data = J2kImage.ToBytes(source, pl);
+
+            // A ParameterList needs a DefaultParameterList backing it (as GetDefaultDecoderParameterList()'s
+            // own result does not) for FileBitstreamReaderAgent's constructor to accept it.
+            var decPl = new ParameterList(J2kImage.GetDefaultDecoderParameterList());
+            decPl["parsing"] = "off"; // isTruncMode = true; the TLM branch in SetTile is skipped entirely
+            using var stream = new MemoryStream(data);
+            var decoder = CreateBitstreamReader(stream, decPl);
+
+            Assert.True(decoder.SupportsFastTileAccess(), "the codestream was written with Htlm=on");
+            Assert.False(decoder.SeekToTile(4), "parsing=off forces the sequential path in SetTile; SeekToTile must say so");
         }
 
         [Fact]

@@ -18,6 +18,11 @@ This file starts with 2.4.0. Earlier releases are described on the
   either way), but still re-scanned and reallocated the tile's entire PLT entry list, and logged a misleading "using PLT fast-path" message, on every
   packet. PLT markers exist to make decoding faster; this made codestreams that use them slower than ones that don't, with no benefit. Removed the
   dead stub along with the per-tile counter it needed, which was only ever tracked for its sake.
+- **`FileBitstreamReaderAgent.SeekToTile` could report a fast TLM seek succeeded when it had not.** It computed its return value from TLM data
+  being present and valid, but `SetTile`'s actual TLM fast path is also gated on parsing not being turned off (`isTruncMode`, set whenever the
+  `parsing` option is `off`, including whenever a code-block quit condition is used), and can itself fall back silently if the TLM-recorded offset
+  turns out not to point at the expected tile. `SetTile` now records whether its own call actually took the fast path, and `SeekToTile` reports that
+  instead of re-deriving (and getting wrong) its own guess.
 
 ### Changed
 

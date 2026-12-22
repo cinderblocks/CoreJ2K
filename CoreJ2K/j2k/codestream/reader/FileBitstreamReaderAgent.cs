@@ -233,6 +233,9 @@ namespace CoreJ2K.j2k.codestream.reader
         /// <summary>The offset of each tile from the start of the codestream, found from the TLM data; null until needed.</summary>
         private long[]? tlmTileOffsets;
 
+        /// <summary>Whether the most recent <see cref="SetTile"/> call actually used the TLM fast path, for <see cref="SeekToTile"/> to report.</summary>
+        private bool lastSetTileUsedTlmFastPath;
+
         private long[] BuildTlmTileOffsets(codestream.metadata.TilePartLengthsData tlmData)
         {
             var lengths = new long[tlmData.MaxTileIndex + 1];
@@ -272,14 +275,12 @@ namespace CoreJ2K.j2k.codestream.reader
             var x = tileIndex % ntX;
             var y = tileIndex / ntX;
 
-            // Try TLM fast path first
-            var tlmOffset = GetTileOffsetFromTLM(tileIndex);
-            var usedFastPath = tlmOffset >= 0;
-
-            // Use SetTile which has TLM fast path integrated
+            // SetTile has the TLM fast path integrated; it records whether this specific call actually
+            // used it, since being eligible to try (TLM present, not truncation mode) does not guarantee
+            // it succeeds (truncation mode, inconsistent TLM data, or an I/O error all fall back silently).
             SetTile(x, y);
 
-            return usedFastPath;
+            return lastSetTileUsedTlmFastPath;
         }
 
         // Observed once per packet while a tile's packet headers are parsed, which for a large tile is a noticeable
@@ -2529,6 +2530,10 @@ namespace CoreJ2K.j2k.codestream.reader
             }
             var t = (y * ntX + x);
 
+            // Set by this call to whether the TLM fast path actually ran, for SeekToTile to report accurately:
+            // being eligible to try it (tlmOffset >= 0 && !isTruncMode) is not the same as it having succeeded.
+            lastSetTileUsedTlmFastPath = false;
+
             // TLM Fast Path - O(1) tile access when TLM markers available
             var tlmOffset = GetTileOffsetFromTLM(t);
 
@@ -2571,6 +2576,8 @@ namespace CoreJ2K.j2k.codestream.reader
                     if (actualTile == t)
                     {
                         // TLM fast path succeeded!
+                        lastSetTileUsedTlmFastPath = true;
+
                         // Seek back to start of SOT marker for normal processing
                         inStream.seek((int)tlmOffset);
 
