@@ -37,6 +37,11 @@ This file starts with 2.4.0. Earlier releases are described on the
   `parsing` option is `off`, including whenever a code-block quit condition is used), and can itself fall back silently if the TLM-recorded offset
   turns out not to point at the expected tile. `SetTile` now records whether its own call actually took the fast path, and `SeekToTile` reports that
   instead of re-deriving (and getting wrong) its own guess.
+- **The decoder's `one_tp` option (and `J2KDecoderConfiguration`'s `QuitConditions.DecodeOnlyFirstTilePart`) did nothing.** It is documented and
+  set on the `ParameterList`, same as the other quit conditions (`ncb_quit`, `l_quit`, `m_quit`, `poc_quit`), but `FileBitstreamReaderAgent` never
+  read it back: the tile-part header-reading loop already carried a `maxTP` counter ("if maximum 1 tile part per tile specified") that was
+  decremented every tile-part but never checked. A codestream with more than one tile-part per tile always had every one of them read and decoded
+  regardless of the setting.
 
 ### Changed
 

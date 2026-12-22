@@ -189,6 +189,9 @@ namespace CoreJ2K.j2k.codestream.reader
         /// <summary>Whether to use only first progression order </summary>
         private readonly bool usePOCQuit = false;
 
+        /// <summary>Whether to decode only the first tile-part of each tile ('one_tp' option) </summary>
+        private readonly bool oneTpQuit = false;
+
         /// <summary>
         /// Checks if fast random tile access is available via TLM markers.
         /// TLM markers contain tile-part lengths which enable O(1) seeking to any tile
@@ -326,6 +329,7 @@ namespace CoreJ2K.j2k.codestream.reader
 
             // Check whether quit conditions used
             usePOCQuit = pl.GetBooleanParameter("poc_quit");
+            oneTpQuit = pl.GetBooleanParameter("one_tp");
 
             // Get decoding rate
             bool rateInBytes;
@@ -475,7 +479,7 @@ namespace CoreJ2K.j2k.codestream.reader
 
             try
             {
-                while (remainingTileParts != 0 || TilePartFollows())
+                while ((remainingTileParts != 0 || TilePartFollows()) && (!oneTpQuit || maxTP > 0))
                 {
 
                     tilePartStart = inStream.Pos;
@@ -644,6 +648,11 @@ namespace CoreJ2K.j2k.codestream.reader
                 return;
             }
             remainingTileParts = 0;
+
+            // Stopped deliberately after each tile's first tile-part ('one_tp'), not because the codestream
+            // ran out: later tile-parts (and the EOC marker) may still follow in the stream, so suppress the
+            // "EOC marker not found" warning the same way an exhausted rate budget does.
+            if (oneTpQuit && maxTP <= 0) rateReached = true;
 
             // Update 'res' value once all tile-part headers are read
             if (pl.GetParameter("res") == null)
