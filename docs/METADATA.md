@@ -282,11 +282,9 @@ CoreJ2K supports **Method 2** (ICC profiled) color specification boxes as define
 
 ### Limitations
 
-- COM (comment marker segment) within codestream not yet supported
 - IPTC-IIM (non-XML IPTC) not yet supported
 - Label boxes (Part 2) not yet supported
 - Association boxes not yet supported
-- ICC profile application/color transformation not implemented (profiles are stored/retrieved only)
 
 ## Common ICC Profiles
 

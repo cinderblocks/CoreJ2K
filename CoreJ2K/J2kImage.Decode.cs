@@ -19,6 +19,7 @@ namespace CoreJ2K
     using j2k.util;
     using j2k.wavelet.synthesis;
     using System;
+    using System.Globalization;
     using System.IO;
     using System.Threading;
     using Util;
@@ -124,6 +125,11 @@ namespace CoreJ2K
 
             var nCompCod = hd.NumComps;
             var decSpec = hd.DecoderSpecs;
+
+            // The main header's own informational markers (COM, CRG) are parsed into HeaderInfo
+            // regardless of file format, so they belong in the metadata the caller gets back whether
+            // or not the codestream came wrapped in a JP2 file.
+            MergeCodestreamMetadata(chain.Metadata, hi, nCompCod);
 
             // Get demixed bitdepths
             var depth = new int[nCompCod];
@@ -257,6 +263,43 @@ namespace CoreJ2K
             {
                 // Skip colorspace mapping
                 chain.Image = postCt;
+            }
+        }
+
+        /// <summary>
+        /// Copies the main header's COM (comment) and CRG (component registration) marker segments,
+        /// already parsed into <paramref name="hi"/> by <see cref="HeaderDecoder"/>, into <paramref name="metadata"/>.
+        /// These are codestream markers, not JP2 boxes, so they are not part of what <see cref="FileFormatReader"/> collects.
+        /// </summary>
+        private static void MergeCodestreamMetadata(J2KMetadata metadata, HeaderInfo hi, int numComps)
+        {
+            foreach (var entry in hi.comValue)
+            {
+                var com = entry.Value;
+                if (com.ccom == null) continue; // an Rcom value readCOM does not know how to parse; nothing to surface
+
+                var isMainHeader = entry.Key.StartsWith("main_", StringComparison.Ordinal);
+                var tileIndex = -1;
+                if (!isMainHeader)
+                {
+                    // Keys for tile-part comments are "t{tileIndex}_{comIdx}"
+                    var underscore = entry.Key.IndexOf('_');
+                    tileIndex = int.Parse(entry.Key.Substring(1, underscore - 1), CultureInfo.InvariantCulture);
+                }
+
+                if (com.rcom == Markers.RCOM_GEN_USE) // ISO 8859-15 (Latin) text
+                {
+                    metadata.AddCodestreamComment(System.Text.Encoding.UTF8.GetString(com.ccom), com.rcom, isMainHeader, tileIndex);
+                }
+                else
+                {
+                    metadata.AddCodestreamComment(com.ccom, com.rcom, isMainHeader, tileIndex);
+                }
+            }
+
+            if (hi.crgValue != null)
+            {
+                metadata.ComponentRegistration = ComponentRegistrationData.Create(numComps, hi.crgValue.xcrg, hi.crgValue.ycrg);
             }
         }
 

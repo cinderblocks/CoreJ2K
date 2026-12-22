@@ -2,8 +2,12 @@
 // Licensed under the BSD 3-Clause License.
 
 using System;
+using System.IO;
+using System.Linq;
 using Xunit;
 using CoreJ2K.j2k.fileformat.metadata;
+using CoreJ2K.j2k.util;
+using CoreJ2K.Util;
 
 namespace CoreJ2K.Tests
 {
@@ -289,6 +293,70 @@ namespace CoreJ2K.Tests
             Assert.Equal(0.5, ComponentRegistrationData.ToFractionalPixels(crg.GetVerticalOffset(2)), 5);
             Assert.Equal(0.5, ComponentRegistrationData.ToFractionalPixels(crg!.GetHorizontalOffset(3)), 5);
             Assert.Equal(0.5, ComponentRegistrationData.ToFractionalPixels(crg.GetVerticalOffset(3)), 5);
+        }
+
+        /// <summary>
+        /// Setting <see cref="J2KMetadata.ComponentRegistration"/> before encoding must write a real CRG
+        /// marker segment into the codestream (not just hold the data in memory), and decoding that
+        /// codestream back must read it into the returned metadata's own ComponentRegistration.
+        /// </summary>
+        [Fact]
+        public void ComponentRegistration_RoundTripsThroughARealCodestream()
+        {
+            var rnd = new Random(29);
+            var plane = Enumerable.Range(0, 32 * 32).Select(_ => rnd.Next(256) - 128).ToArray();
+            var source = new InterleavedImageSource(32, 32, 1, 8, new[] { false }, new[] { plane });
+
+            var hOffset = ComponentRegistrationData.FromFractionalPixels(0.25);
+            var vOffset = ComponentRegistrationData.FromFractionalPixels(0.75);
+            var metadata = new J2KMetadata();
+            metadata.SetComponentRegistration(1, new[] { hOffset }, new[] { vOffset });
+
+            var pl = J2kImage.GetDefaultEncoderParameterList();
+            pl["file_format"] = "off";
+            pl["lossless"] = "on";
+            var data = J2kImage.ToBytes(source, metadata, pl);
+
+            var hasCrgMarker = false;
+            for (var i = 0; i + 1 < data.Length; i++)
+            {
+                if (data[i] == 0xFF && data[i + 1] == 0x63) { hasCrgMarker = true; break; }
+            }
+            Assert.True(hasCrgMarker, "setting ComponentRegistration before encoding should write a CRG (0xFF63) marker segment");
+
+            using var stream = new MemoryStream(data);
+            J2kImage.FromStream(stream, out var decodedMetadata);
+
+            Assert.NotNull(decodedMetadata.ComponentRegistration);
+            Assert.Equal(hOffset, decodedMetadata.ComponentRegistration!.GetHorizontalOffset(0));
+            Assert.Equal(vOffset, decodedMetadata.ComponentRegistration.GetVerticalOffset(0));
+        }
+
+        /// <summary>
+        /// A COM (comment) marker segment written via the classic 'HCOM' option is parsed into
+        /// HeaderInfo during decode either way; it must also reach the public J2KMetadata the caller
+        /// gets back, under CodestreamComments, the same way ComponentRegistration does for CRG.
+        /// </summary>
+        [Fact]
+        public void CodestreamComment_RoundTripsThroughARealCodestream()
+        {
+            var rnd = new Random(31);
+            var plane = Enumerable.Range(0, 32 * 32).Select(_ => rnd.Next(256) - 128).ToArray();
+            var source = new InterleavedImageSource(32, 32, 1, 8, new[] { false }, new[] { plane });
+
+            var pl = J2kImage.GetDefaultEncoderParameterList();
+            pl["file_format"] = "off";
+            pl["lossless"] = "on";
+            pl["Hjj2000_COM"] = "off"; // only the custom comment below, to keep this unambiguous
+            pl["HCOM"] = "Created for a test";
+            var data = J2kImage.ToBytes(source, pl);
+
+            using var stream = new MemoryStream(data);
+            J2kImage.FromStream(stream, out var decodedMetadata);
+
+            var comment = Assert.Single(decodedMetadata.GetMainHeaderComments());
+            Assert.Equal("Created for a test", comment.GetText());
+            Assert.False(comment.IsBinary);
         }
     }
 }

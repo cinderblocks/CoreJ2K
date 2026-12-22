@@ -1043,6 +1043,10 @@ namespace CoreJ2K
                 {
                     headenc.DcoSegment = dcoSegment;
                 }
+                if (metadata?.ComponentRegistration != null)
+                {
+                    headenc.CrgSegment = metadata.ComponentRegistration;
+                }
                 if (hasNlt)
                 {
                     headenc.NLTSegments = nltSegments;

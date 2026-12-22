@@ -5,6 +5,16 @@ This file starts with 2.4.0. Earlier releases are described on the
 
 ## Unreleased
 
+### Added
+
+- **Component registration (CRG) now round-trips.** `J2KMetadata.ComponentRegistration` (or `SetComponentRegistration`/`SetChromaPosition`)
+  set before encoding now writes a real CRG marker segment (ISO/IEC 15444-1 Annex A.11.3) giving each component's sub-pixel horizontal/vertical
+  offset from the reference grid; decoding a codestream that carries one reads it back into the same property. The data model and a marker writer
+  already existed but neither was ever connected to the encoder or decoder.
+- **Codestream comments (COM markers) are now surfaced on decode.** `J2KMetadata.CodestreamComments` (and `GetMainHeaderComments`/`GetTileComments`)
+  are populated from COM marker segments found while decoding, main header and tile-part headers alike. Writing them with the classic `HCOM`
+  option already worked; the marker was parsed internally but never reached the metadata the caller gets back from `FromStream`/`FromBytes`.
+
 ### Fixed
 
 - **Encoding a signed-source component always wrote it as unsigned in the SIZ marker.** `BlkImgDataSrc.IsOrigSigned` is how a reader (a signed PGX,

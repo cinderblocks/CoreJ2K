@@ -221,6 +221,13 @@ namespace CoreJ2K.j2k.codestream.writer
         public CbdMarkerSegment CbdSegment { get; set; }
 
         /// <summary>
+        /// Component registration (CRG) marker segment to emit (ISO/IEC 15444-1 Annex A.11.3), giving the
+        /// sub-pixel horizontal/vertical offset of each component from the reference grid. Purely
+        /// informational; does not affect decoding. Not written when null or when every offset is zero.
+        /// </summary>
+        public CoreJ2K.j2k.fileformat.metadata.ComponentRegistrationData CrgSegment { get; set; }
+
+        /// <summary>
         /// Arbitrary Transformation Kernel (ATK) marker segment to emit (Part 2). When
         /// non-null, triggers Part 2 capability signaling; the COD/COC transformation
         /// bytes reference the kernel through the custom analysis filters' FilterType.
@@ -699,6 +706,14 @@ namespace CoreJ2K.j2k.codestream.writer
                 {
                     nlt.Write(hbuf);
                 }
+            }
+
+            // +--------------------------+
+            // |    Comp. REGistration (CRG) |
+            // +--------------------------+
+            if (CrgSegment != null)
+            {
+                new markers.CRGMarkerWriter(nComp, CrgSegment.HorizontalOffsets, CrgSegment.VerticalOffsets).Write(hbuf);
             }
 
             // +--------------------------+
