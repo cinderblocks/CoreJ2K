@@ -216,7 +216,7 @@ namespace CoreJ2K.j2k.codestream.reader
         private int[] _prevTCH;
 
         /// <summary>PLT (Packet Length) marker segment data for fast packet access</summary>
-        private readonly PacketLengthsData pltData;
+        private PacketLengthsData pltData;
 
         /// <summary>Whether PLT fast-path is available and should be used</summary>
         private bool usePLTFastPath;
@@ -244,14 +244,13 @@ namespace CoreJ2K.j2k.codestream.reader
             ncbQuit = false;
             this.maxCB = maxCB;
 
+            // hd has not read any tile-part headers yet at this point (this constructor runs before
+            // FileBitstreamReaderAgent's own constructor reads them), so PLT marker segments - which live in
+            // tile-part headers, never the main header - are never parsed yet; hd.GetPLTData() is always null
+            // here. pltData is refreshed from hd in restart(), by which point every tile-part header in the
+            // codestream has been read.
             this.pltData = hd.GetPLTData();
             this.usePLTFastPath = (pltData != null && pltData.HasPacketLengths);
-
-            if (usePLTFastPath)
-            {
-                FacilityManager.GetMsgLogger().printmsg(MsgLogger_Fields.INFO,
-                    "PLT markers available - fast packet access enabled");
-            }
         }
 
 
@@ -289,7 +288,9 @@ namespace CoreJ2K.j2k.codestream.reader
             pktIdx = 0;
             ephUsed = decSpec.ephs.GetBoolTileDef(tIdx);
 
-            // Update PLT fast-path availability for this tile
+            // Refresh from hd: by now every tile-part header in the codestream (main header included) has been
+            // read, so this reflects real PLT marker segments, unlike the constructor's capture (see there).
+            pltData = hd.GetPLTData();
             usePLTFastPath = (pltData != null &&
                               pltData.HasPacketLengths &&
                               pltData.GetPacketCount(tIdx) > 0);

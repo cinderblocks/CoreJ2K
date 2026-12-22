@@ -42,6 +42,13 @@ This file starts with 2.4.0. Earlier releases are described on the
   read it back: the tile-part header-reading loop already carried a `maxTP` counter ("if maximum 1 tile part per tile specified") that was
   decremented every tile-part but never checked. A codestream with more than one tile-part per tile always had every one of them read and decoded
   regardless of the setting.
+- **PLT (packet length) marker data never actually reached `PktDecoder`'s fast path, in any codestream.** `PktDecoder`'s constructor captured
+  `HeaderDecoder.GetPLTData()` once into a `readonly` field, but that constructor runs before any tile-part header — where PLT marker segments
+  live, never the main header — has been read, so the captured value was always `null`. `SupportsFastPacketAccess()` always returned `false` and
+  the PLT-aware code-block offset calculation in `readPktBody` never ran, regardless of whether `Hplt=on` was used to encode. It is refreshed in
+  `restart()` now, by which point every tile-part header in the codestream has actually been read. Found while replacing
+  `PktDecoderPLTIntegrationTests` and most of `TLMFastAccessTests`, which asserted nothing real (a mocked decoder that was never constructed, or
+  silently skipped for `TestData/*.jp2` fixtures that do not exist in this repository) with tests that actually build and decode a codestream.
 
 ### Changed
 

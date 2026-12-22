@@ -1,326 +1,44 @@
-// Copyright (c) 2025 Sjofn LLC.
+// Copyright (c) 2026 Sjofn LLC.
 // Licensed under the BSD 3-Clause License.
 
 using System;
-using System.Diagnostics;
-using System.IO;
 using System.Linq;
-using CoreJ2K;
+using System.IO;
 using CoreJ2K.j2k.codestream;
 using CoreJ2K.j2k.codestream.reader;
 using CoreJ2K.j2k.util;
 using CoreJ2K.Util;
 using Xunit;
-using Xunit.Abstractions;
 
 namespace CoreJ2K.Tests
 {
     /// <summary>
-    /// Tests for TLM (Tile-part Lengths) marker fast random tile access.
-    /// Tests verify that TLM markers enable O(1) tile seeking instead of O(n) sequential parsing.
+    /// Tests for TLM (Tile-part Lengths) marker fast random tile access: that <see cref="FileBitstreamReaderAgent.SupportsFastTileAccess"/>
+    /// reflects whether a codestream actually carries TLM markers, and that <see cref="FileBitstreamReaderAgent.SeekToTile"/>/<see cref="FileBitstreamReaderAgent.SetTile"/>
+    /// land on the tile that was asked for - using codestreams built in memory with <see cref="J2kImage.ToBytes(j2k.image.BlkImgDataSrc,ParameterList)"/>,
+    /// not file fixtures that do not exist in this repository (every test here used to silently no-op when
+    /// <c>TestData/*.jp2</c> was missing, which it always was).
     /// </summary>
     public class TLMFastAccessTests
     {
-        private readonly ITestOutputHelper _output;
-
-        public TLMFastAccessTests(ITestOutputHelper output)
+        private static int[] MakeComponent(int width, int height, int seed)
         {
-            _output = output;
+            var rnd = new Random(seed);
+            var comp = new int[width * height];
+            for (var y = 0; y < height; y++)
+                for (var x = 0; x < width; x++)
+                    comp[y * width + x] = Math.Clamp(128 + (int)(70 * Math.Sin(x / 9.0) * Math.Cos(y / 7.0)) + rnd.Next(-15, 16), 0, 255) - 128;
+            return comp;
         }
 
-        [Fact]
-        public void TestSupportsFastTileAccess_WithoutTLM_ReturnsFalse()
+        private static byte[] Encode(int[] comp, int width, int height, Action<ParameterList> configure)
         {
-            // This test requires a J2K file WITHOUT TLM markers
-            // For now, we'll skip if no test file exists
-            var testFile = Path.Combine("TestData", "no_tlm.jp2");
-            if (!File.Exists(testFile))
-            {
-                _output.WriteLine($"Skipping test: {testFile} not found");
-                return;
-            }
-
-            using var stream = File.OpenRead(testFile);
-            var decoder = CreateBitstreamReader(stream);
-
-            Assert.False(decoder.SupportsFastTileAccess());
-            _output.WriteLine("? Correctly detected absence of TLM markers");
-        }
-
-        [Fact]
-        public void TestSupportsFastTileAccess_WithTLM_ReturnsTrue()
-        {
-            // This test requires a J2K file WITH TLM markers
-            var testFile = Path.Combine("TestData", "with_tlm.jp2");
-            if (!File.Exists(testFile))
-            {
-                _output.WriteLine($"Skipping test: {testFile} not found");
-                _output.WriteLine("To create test files with TLM markers, encode with -Ptlm=on option");
-                return;
-            }
-
-            using var stream = File.OpenRead(testFile);
-            var decoder = CreateBitstreamReader(stream);
-
-            Assert.True(decoder.SupportsFastTileAccess());
-            _output.WriteLine("? Successfully detected TLM markers");
-        }
-
-        [Fact]
-        public void TestSeekToTile_WithTLM_UsesFastPath()
-        {
-            var testFile = Path.Combine("TestData", "tiled_with_tlm.jp2");
-            if (!File.Exists(testFile))
-            {
-                _output.WriteLine($"Skipping test: {testFile} not found");
-                _output.WriteLine("Create a tiled image with TLM markers for testing");
-                return;
-            }
-
-            using var stream = File.OpenRead(testFile);
-            var decoder = CreateBitstreamReader(stream);
-
-            if (!decoder.SupportsFastTileAccess())
-            {
-                _output.WriteLine("Test file does not contain TLM markers, skipping");
-                return;
-            }
-
-            // Test seeking to middle tile
-            var numTiles = decoder.GetNumTiles();
-            if (numTiles < 10)
-            {
-                _output.WriteLine($"Test file has only {numTiles} tiles, need at least 10");
-                return;
-            }
-
-            var targetTile = numTiles / 2;
-            _output.WriteLine($"Seeking to tile {targetTile} of {numTiles}");
-
-            var sw = Stopwatch.StartNew();
-            var usedFastPath = decoder.SeekToTile(targetTile);
-            sw.Stop();
-
-            Assert.True(usedFastPath, "Should have used TLM fast path");
-            Assert.True(sw.ElapsedMilliseconds < 100, 
-                $"Fast path should be instant, took {sw.ElapsedMilliseconds}ms");
-
-            _output.WriteLine($"? Fast seek completed in {sw.ElapsedMilliseconds}ms");
-        }
-
-        [Fact]
-        public void TestSeekToTile_SequentialFallback_Works()
-        {
-            var testFile = Path.Combine("TestData", "no_tlm.jp2");
-            if (!File.Exists(testFile))
-            {
-                _output.WriteLine($"Skipping test: {testFile} not found");
-                return;
-            }
-
-            using var stream = File.OpenRead(testFile);
-            var decoder = CreateBitstreamReader(stream);
-
-            Assert.False(decoder.SupportsFastTileAccess());
-
-            // Should still work via sequential access
-            var numTiles = decoder.GetNumTiles();
-            if (numTiles > 1)
-            {
-                var usedFastPath = decoder.SeekToTile(1);
-                Assert.False(usedFastPath, "Should not use fast path without TLM");
-                _output.WriteLine("? Sequential fallback works correctly");
-            }
-        }
-
-        [Fact]
-        public void TestSeekToTile_InvalidIndex_ThrowsException()
-        {
-            var testFile = Path.Combine("TestData", "test_image.jp2");
-            if (!File.Exists(testFile))
-            {
-                _output.WriteLine($"Skipping test: {testFile} not found");
-                return;
-            }
-
-            using var stream = File.OpenRead(testFile);
-            var decoder = CreateBitstreamReader(stream);
-
-            var numTiles = decoder.GetNumTiles();
-
-            // Test negative index
-            Assert.Throws<ArgumentOutOfRangeException>(() => decoder.SeekToTile(-1));
-
-            // Test index too large
-            Assert.Throws<ArgumentOutOfRangeException>(() => decoder.SeekToTile(numTiles));
-
-            _output.WriteLine("? Correctly validates tile index bounds");
-        }
-
-        [Fact]
-        public void TestRandomTileAccess_Performance()
-        {
-            var testFile = Path.Combine("TestData", "large_tiled_with_tlm.jp2");
-            if (!File.Exists(testFile))
-            {
-                _output.WriteLine($"Skipping test: {testFile} not found");
-                _output.WriteLine("Create a large tiled image (100+ tiles) with TLM for performance testing");
-                return;
-            }
-
-            using var stream = File.OpenRead(testFile);
-            var decoder = CreateBitstreamReader(stream);
-
-            if (!decoder.SupportsFastTileAccess())
-            {
-                _output.WriteLine("Test file does not contain TLM markers, skipping");
-                return;
-            }
-
-            var numTiles = decoder.GetNumTiles();
-            if (numTiles < 100)
-            {
-                _output.WriteLine($"Test file has only {numTiles} tiles, need at least 100 for meaningful performance test");
-                return;
-            }
-
-            // Access 10 random tiles
-            var random = new Random(42); // Fixed seed for reproducibility
-            var tilesToAccess = new int[10];
-            for (int i = 0; i < 10; i++)
-            {
-                tilesToAccess[i] = random.Next(numTiles);
-            }
-
-            _output.WriteLine($"Accessing 10 random tiles out of {numTiles}:");
-
-            var totalTime = Stopwatch.StartNew();
-            foreach (var tileIdx in tilesToAccess)
-            {
-                var sw = Stopwatch.StartNew();
-                var usedFastPath = decoder.SeekToTile(tileIdx);
-                sw.Stop();
-
-                Assert.True(usedFastPath, $"Should use fast path for tile {tileIdx}");
-                _output.WriteLine($"  Tile {tileIdx}: {sw.ElapsedMilliseconds}ms");
-            }
-            totalTime.Stop();
-
-            var avgTime = totalTime.ElapsedMilliseconds / 10.0;
-            _output.WriteLine($"Average seek time: {avgTime:F2}ms");
-            
-            // With TLM, random access should be very fast
-            Assert.True(avgTime < 50, $"Average seek time {avgTime:F2}ms is too slow");
-            _output.WriteLine($"? Fast random access performance verified");
-        }
-
-        [Fact]
-        public void TestSetTile_WithTLM_UsesOptimizedPath()
-        {
-            var testFile = Path.Combine("TestData", "tiled_with_tlm.jp2");
-            if (!File.Exists(testFile))
-            {
-                _output.WriteLine($"Skipping test: {testFile} not found");
-                return;
-            }
-
-            using var stream = File.OpenRead(testFile);
-            var decoder = CreateBitstreamReader(stream);
-
-            if (!decoder.SupportsFastTileAccess())
-            {
-                _output.WriteLine("Test file does not contain TLM markers, skipping");
-                return;
-            }
-
-            // Get number of tiles - using actual tile count API
-            var numTiles = decoder.GetNumTiles();
-
-            if (numTiles < 4)
-            {
-                _output.WriteLine("Need at least 4 tiles for this test");
-                return;
-            }
-
-            // Test SetTile with coordinates (should use TLM internally)
-            var sw = Stopwatch.StartNew();
-            decoder.SetTile(1, 1); // Access tile at position (1,1)
-            sw.Stop();
-
-            Assert.True(sw.ElapsedMilliseconds < 100, 
-                $"SetTile should use TLM fast path, took {sw.ElapsedMilliseconds}ms");
-
-            _output.WriteLine($"? SetTile(1,1) completed in {sw.ElapsedMilliseconds}ms using TLM");
-        }
-
-        [Fact]
-        public void TestTLMConsistency_VerifiesCorrectTile()
-        {
-            var testFile = Path.Combine("TestData", "tiled_with_tlm.jp2");
-            if (!File.Exists(testFile))
-            {
-                _output.WriteLine($"Skipping test: {testFile} not found");
-                return;
-            }
-
-            using var stream = File.OpenRead(testFile);
-            var decoder = CreateBitstreamReader(stream);
-
-            if (!decoder.SupportsFastTileAccess())
-            {
-                _output.WriteLine("Test file does not contain TLM markers, skipping");
-                return;
-            }
-
-            var numTiles = decoder.GetNumTiles();
-            if (numTiles < 5)
-            {
-                _output.WriteLine($"Need at least 5 tiles, found {numTiles}");
-                return;
-            }
-
-            // Seek to tile 3 and verify we're at the correct tile
-            decoder.SeekToTile(3);
-            
-            // The decoder should now be positioned at tile 3
-            var currentTile = decoder.TileIdx;
-            
-            // Note: TileIdx might be the tile we're currently decoding
-            // We mainly verify that seeking doesn't crash and positions correctly
-            _output.WriteLine($"? Successfully sought to tile 3, current tile index: {currentTile}");
-        }
-
-        [Theory]
-        [InlineData(0)]    // First tile
-        [InlineData(5)]    // Middle tile
-        [InlineData(9)]    // Last tile
-        public void TestSeekToTile_VariousPositions(int tileIndex)
-        {
-            var testFile = Path.Combine("TestData", "tiled_with_tlm.jp2");
-            if (!File.Exists(testFile))
-            {
-                _output.WriteLine($"Skipping test: {testFile} not found");
-                return;
-            }
-
-            using var stream = File.OpenRead(testFile);
-            var decoder = CreateBitstreamReader(stream);
-
-            var numTiles = decoder.GetNumTiles();
-            if (tileIndex >= numTiles)
-            {
-                _output.WriteLine($"Tile {tileIndex} not available (only {numTiles} tiles)");
-                return;
-            }
-
-            if (!decoder.SupportsFastTileAccess())
-            {
-                _output.WriteLine("Test file does not contain TLM markers, skipping");
-                return;
-            }
-
-            decoder.SeekToTile(tileIndex);
-            _output.WriteLine($"? Successfully accessed tile {tileIndex}");
+            var pl = J2kImage.GetDefaultEncoderParameterList();
+            pl["file_format"] = "off";
+            pl["lossless"] = "on";
+            configure(pl);
+            var source = new InterleavedImageSource(width, height, 1, 8, new[] { false }, new[] { comp });
+            return J2kImage.ToBytes(source, null, pl)!;
         }
 
         /// <summary>
@@ -330,11 +48,138 @@ namespace CoreJ2K.Tests
         private static FileBitstreamReaderAgent CreateBitstreamReader(Stream stream, ParameterList? pl = null)
         {
             var inStream = new ISRandomAccessIO(stream);
-            pl ??= J2kImage.GetDefaultDecoderParameterList();
+            // FileBitstreamReaderAgent's constructor needs pl.DefaultParameterList set, which only the
+            // ParameterList(ParameterList) constructor does - J2kImage.GetDefaultDecoderParameterList()'s own
+            // result does not have it set.
+            pl ??= new ParameterList(J2kImage.GetDefaultDecoderParameterList());
             var hi = new HeaderInfo();
             var hd = new HeaderDecoder(inStream, pl, hi);
             var breader = BitstreamReaderAgent.createInstance(inStream, hd, pl, hd.DecoderSpecs, false, hi);
             return (FileBitstreamReaderAgent)breader;
+        }
+
+        [Fact]
+        public void SupportsFastTileAccess_IsFalse_WithoutTlmMarkers()
+        {
+            var comp = MakeComponent(200, 160, 1);
+            var data = Encode(comp, 200, 160, pl => { pl["tiles"] = "50 40"; });
+
+            using var stream = new MemoryStream(data);
+            var decoder = CreateBitstreamReader(stream);
+
+            Assert.False(decoder.SupportsFastTileAccess());
+        }
+
+        [Fact]
+        public void SupportsFastTileAccess_IsTrue_WithTlmMarkers()
+        {
+            var comp = MakeComponent(200, 160, 2);
+            var data = Encode(comp, 200, 160, pl => { pl["tiles"] = "50 40"; pl["Htlm"] = "on"; });
+
+            using var stream = new MemoryStream(data);
+            var decoder = CreateBitstreamReader(stream);
+
+            Assert.True(decoder.SupportsFastTileAccess());
+        }
+
+        /// <summary>A 5x4 grid of tiles, with or without a TLM marker.</summary>
+        private static byte[] EncodeGrid(int[] comp, bool tlm) =>
+            Encode(comp, 200, 160, pl =>
+            {
+                pl["tiles"] = "40 40"; // 5 columns x 4 rows = 20 tiles
+                if (tlm) pl["Htlm"] = "on";
+            });
+
+        [Theory]
+        [InlineData(0)]  // first tile
+        [InlineData(1)]  // second column, still row 0
+        [InlineData(10)] // middle, second row
+        [InlineData(19)] // last tile
+        public void SeekToTile_WithTlm_ReportsTheFastPath_AndLandsOnTheRequestedTile(int tileIndex)
+        {
+            var comp = MakeComponent(200, 160, 3);
+            var data = EncodeGrid(comp, tlm: true);
+
+            using var stream = new MemoryStream(data);
+            var decoder = CreateBitstreamReader(stream);
+            Assert.True(decoder.SupportsFastTileAccess());
+
+            Assert.True(decoder.SeekToTile(tileIndex), $"tile {tileIndex}: a codestream with Htlm=on should seek via the TLM fast path");
+            Assert.Equal(tileIndex, decoder.TileIdx);
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(10)]
+        [InlineData(19)]
+        public void SeekToTile_WithoutTlm_ReportsTheSequentialPath_ButStillLandsOnTheRequestedTile(int tileIndex)
+        {
+            var comp = MakeComponent(200, 160, 4);
+            var data = EncodeGrid(comp, tlm: false);
+
+            using var stream = new MemoryStream(data);
+            var decoder = CreateBitstreamReader(stream);
+            Assert.False(decoder.SupportsFastTileAccess());
+
+            Assert.False(decoder.SeekToTile(tileIndex), $"tile {tileIndex}: without TLM, SeekToTile must report the sequential path, not a fast one it never took");
+            Assert.Equal(tileIndex, decoder.TileIdx);
+        }
+
+        [Fact]
+        public void SeekToTile_InvalidIndex_ThrowsOutOfRange()
+        {
+            var comp = MakeComponent(200, 160, 5);
+            var data = EncodeGrid(comp, tlm: true);
+
+            using var stream = new MemoryStream(data);
+            var decoder = CreateBitstreamReader(stream);
+            var numTiles = decoder.GetNumTiles();
+            Assert.Equal(20, numTiles);
+
+            Assert.Throws<ArgumentOutOfRangeException>(() => decoder.SeekToTile(-1));
+            Assert.Throws<ArgumentOutOfRangeException>(() => decoder.SeekToTile(numTiles));
+        }
+
+        [Fact]
+        public void SetTile_JumpingNonSequentially_LandsOnTheRequestedTileEveryTime()
+        {
+            // The point of TLM access is not having to visit tiles in order: jump around and check each lands
+            // where it says it will, not just the next one after wherever decoding already was.
+            var comp = MakeComponent(200, 160, 6);
+            var data = EncodeGrid(comp, tlm: true);
+
+            using var stream = new MemoryStream(data);
+            var decoder = CreateBitstreamReader(stream);
+
+            // 5 columns x 4 rows; visit them out of order, including backwards jumps.
+            var visits = new (int X, int Y)[] { (3, 2), (0, 0), (4, 3), (1, 1), (4, 0), (0, 3), (2, 2) };
+            foreach (var (x, y) in visits)
+            {
+                decoder.SetTile(x, y);
+                Assert.Equal(y * 5 + x, decoder.TileIdx);
+            }
+        }
+
+        [Fact]
+        public void SeekToTile_OverManyTiles_InRandomOrder_AlwaysLandsOnTheRequestedTile()
+        {
+            var comp = MakeComponent(400, 400, 7);
+            var data = Encode(comp, 400, 400, pl => { pl["tiles"] = "20 20"; pl["Htlm"] = "on"; }); // 400 tiles
+
+            using var stream = new MemoryStream(data);
+            var decoder = CreateBitstreamReader(stream);
+            Assert.True(decoder.SupportsFastTileAccess());
+
+            var numTiles = decoder.GetNumTiles();
+            Assert.Equal(400, numTiles);
+
+            var rnd = new Random(42);
+            for (var i = 0; i < 25; i++)
+            {
+                var tile = rnd.Next(numTiles);
+                Assert.True(decoder.SeekToTile(tile), $"tile {tile} of {numTiles}: should use the TLM fast path");
+                Assert.Equal(tile, decoder.TileIdx);
+            }
         }
 
         /// <summary>
@@ -364,29 +209,6 @@ namespace CoreJ2K.Tests
 
             Assert.True(decoder.SupportsFastTileAccess(), "the codestream was written with Htlm=on");
             Assert.False(decoder.SeekToTile(4), "parsing=off forces the sequential path in SetTile; SeekToTile must say so");
-        }
-
-        [Fact]
-        public void TestDocumentation_Example()
-        {
-            _output.WriteLine("TLM Fast Access API Usage Examples:");
-            _output.WriteLine("");
-            _output.WriteLine("// Check if TLM markers are available");
-            _output.WriteLine("if (decoder.SupportsFastTileAccess())");
-            _output.WriteLine("{");
-            _output.WriteLine("    // Use fast O(1) random access");
-            _output.WriteLine("    decoder.SeekToTile(500); // Instant!");
-            _output.WriteLine("}");
-            _output.WriteLine("else");
-            _output.WriteLine("{");
-            _output.WriteLine("    // Falls back to O(n) sequential");
-            _output.WriteLine("    decoder.SetTile(x, y); // Slower");
-            _output.WriteLine("}");
-            _output.WriteLine("");
-            _output.WriteLine("Expected performance improvements:");
-            _output.WriteLine("  - Access tile 100 (of 1000): 1000x faster");
-            _output.WriteLine("  - GIS server tile request: ~30s ? ~0.03s");
-            _output.WriteLine("  - Medical imaging zoom: ~30s ? ~0.05s");
         }
     }
 }

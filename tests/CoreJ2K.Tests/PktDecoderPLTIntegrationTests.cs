@@ -1,459 +1,138 @@
-// Copyright (c) 2025 Sjofn LLC.
+// Copyright (c) 2026 Sjofn LLC.
 // Licensed under the BSD 3-Clause License.
 
 using System;
-using System.Diagnostics;
 using System.IO;
-using CoreJ2K.j2k.codestream.metadata;
+using System.Linq;
+using CoreJ2K.j2k.codestream;
 using CoreJ2K.j2k.codestream.reader;
+using CoreJ2K.j2k.util;
+using CoreJ2K.Util;
 using Xunit;
-using Xunit.Abstractions;
 
 namespace CoreJ2K.Tests
 {
     /// <summary>
-    /// Integration tests for PktDecoder with PLT (Packet Length) marker fast-path optimization.
-    /// Tests verify that PLT markers enable 5-10x faster packet operations when integrated with PktDecoder.
+    /// Integration tests for <see cref="PktDecoder"/>'s PLT (packet length marker) fast path: that
+    /// <see cref="PktDecoder.SupportsFastPacketAccess"/> reflects real PLT data parsed from a codestream, and
+    /// that the PLT-aware code-block offset calculation in <c>readPktBody</c> (ISO/IEC 15444-1 A.7.4) decodes
+    /// to the same image as the non-PLT path, rather than merely printing what the fast path is supposed to do.
     /// </summary>
     public class PktDecoderPLTIntegrationTests
     {
-        private readonly ITestOutputHelper _output;
-
-        public PktDecoderPLTIntegrationTests(ITestOutputHelper _output)
+        private static int[] MakeComponent(int width, int height, int seed)
         {
-            this._output = _output;
+            var rnd = new Random(seed);
+            var comp = new int[width * height];
+            for (var y = 0; y < height; y++)
+                for (var x = 0; x < width; x++)
+                    comp[y * width + x] = Math.Clamp(128 + (int)(70 * Math.Sin(x / 6.0) * Math.Cos(y / 8.0)) + rnd.Next(-15, 16), 0, 255) - 128;
+            return comp;
         }
 
-        #region Test Infrastructure
+        private static byte[] Encode(int[] comp, int width, int height, Action<ParameterList> configure)
+        {
+            var pl = J2kImage.GetDefaultEncoderParameterList();
+            pl["file_format"] = "off";
+            configure(pl);
+            var source = new InterleavedImageSource(width, height, 1, 8, new[] { false }, new[] { comp });
+            return J2kImage.ToBytes(source, null, pl)!;
+        }
+
+        /// <summary>Builds a real FileBitstreamReaderAgent, the same way J2kImage's own decode chain does, so its
+        /// (public) <c>pktDec</c> is the actual PktDecoder a decode would use, not a stand-in.</summary>
+        private static FileBitstreamReaderAgent CreateBitstreamReader(Stream stream)
+        {
+            var inStream = new ISRandomAccessIO(stream);
+            // FileBitstreamReaderAgent's constructor needs pl.DefaultParameterList set, which only the
+            // ParameterList(ParameterList) constructor does.
+            var pl = new ParameterList(J2kImage.GetDefaultDecoderParameterList());
+            var hi = new HeaderInfo();
+            var hd = new HeaderDecoder(inStream, pl, hi);
+            var breader = BitstreamReaderAgent.createInstance(inStream, hd, pl, hd.DecoderSpecs, false, hi);
+            return (FileBitstreamReaderAgent)breader;
+        }
+
+        [Fact]
+        public void SupportsFastPacketAccess_IsTrue_WhenTheCodestreamCarriesPltMarkers()
+        {
+            var comp = MakeComponent(80, 64, 1);
+            var data = Encode(comp, 80, 64, pl => { pl["lossless"] = "on"; pl["Hplt"] = "on"; });
+
+            using var stream = new MemoryStream(data);
+            var decoder = CreateBitstreamReader(stream);
+
+            // usePLTFastPath only reflects a specific tile's real PLT data once PktDecoder.restart() has run
+            // for it, which SetTile does as part of reading that tile's packets - the same as a real decode.
+            decoder.SetTile(0, 0);
+
+            Assert.True(decoder.pktDec.SupportsFastPacketAccess(), "PktDecoder's own PLT data came from a real Hplt=on codestream");
+        }
+
+        [Fact]
+        public void SupportsFastPacketAccess_IsFalse_WithoutPltMarkers()
+        {
+            var comp = MakeComponent(80, 64, 2);
+            var data = Encode(comp, 80, 64, pl => { pl["lossless"] = "on"; });
+
+            using var stream = new MemoryStream(data);
+            var decoder = CreateBitstreamReader(stream);
+            decoder.SetTile(0, 0);
+
+            Assert.False(decoder.pktDec.SupportsFastPacketAccess());
+        }
+
+        public static TheoryData<string, int> Scenarios() => new TheoryData<string, int>
+        {
+            { "lossless, single tile", 1 },
+            { "lossless, several tiles", 1 },
+            { "lossy, several layers", 1 },
+            { "lossless, several tiles, multithreaded", 4 },
+        };
+
+        private static byte[] EncodeScenario(string name, int[] comp, int width, int height, bool plt)
+        {
+            return Encode(comp, width, height, pl =>
+            {
+                switch (name)
+                {
+                    case "lossless, single tile": pl["lossless"] = "on"; break;
+                    case "lossless, several tiles": pl["lossless"] = "on"; pl["tiles"] = "40 32"; break;
+                    case "lossy, several layers": pl["lossless"] = "off"; pl["rate"] = "2.5"; pl["Alayers"] = "0.2 +4 2.5"; break;
+                    case "lossless, several tiles, multithreaded": pl["lossless"] = "on"; pl["tiles"] = "40 32"; break;
+                }
+                if (plt) pl["Hplt"] = "on";
+            });
+        }
 
         /// <summary>
-        /// Creates a mock decoder with PLT data for testing
+        /// The only difference between these two streams is the PLT marker: one makes PktDecoder's constructor
+        /// set <c>usePLTFastPath</c> and take the code-block offset branch that trusts the already-parsed packet
+        /// length instead of deriving it, the other does not. Both must decode to the same image.
         /// </summary>
-        private (PktDecoder decoder, PacketLengthsData pltData) CreateMockDecoderWithPLT()
+        [Theory]
+        [MemberData(nameof(Scenarios))]
+        public void DecodingWithPlt_ProducesTheSameImage_AsWithoutIt(string scenario, int threads)
         {
-            // Note: This would normally require a full JPEG 2000 decoding setup
-            // For unit testing, we're validating the PLT infrastructure independently
-            
-            var pltData = new PacketLengthsData();
-            
-            // Add sample packet lengths for tile 0
-            pltData.AddPacket(0, 500);
-            pltData.AddPacket(0, 750);
-            pltData.AddPacket(0, 1000);
-            pltData.AddPacket(0, 1250);
-            pltData.AddPacket(0, 1500);
+            var comp = MakeComponent(160, 128, 3);
+            var withPlt = EncodeScenario(scenario, comp, 160, 128, plt: true);
+            var withoutPlt = EncodeScenario(scenario, comp, 160, 128, plt: false);
 
-            // In a real scenario, PktDecoder would be created with HeaderDecoder
-            // that contains this PLT data
-            
-            return (null!, pltData);  // Return null decoder for now, real tests need full setup
-        }
+            var decodePl = J2kImage.GetDefaultDecoderParameterList();
+            decodePl["threads"] = threads.ToString();
 
-        #endregion
+            var a = J2kImage.FromBytes(withPlt, decodePl);
+            var b = J2kImage.FromBytes(withoutPlt, decodePl);
 
-        #region API Method Tests
+            Assert.True(a.GetComponent(0).SequenceEqual(b.GetComponent(0)),
+                $"{scenario}: PktDecoder's PLT-aware code-block offset path decoded differently than the non-PLT path");
 
-        [Fact]
-        public void TestSupportsFastPacketAccess_Concept()
-        {
-            // This test documents the API usage pattern
-            _output.WriteLine("PktDecoder PLT Integration API:");
-            _output.WriteLine("");
-            _output.WriteLine("// Check if PLT is available");
-            _output.WriteLine("if (pktDecoder.SupportsFastPacketAccess())");
-            _output.WriteLine("{");
-            _output.WriteLine("    // PLT fast-path will be used automatically");
-            _output.WriteLine("    pktDecoder.readPktHead(layer, res, comp, precinct, cbInfo, nBytes);");
-            _output.WriteLine("    pktDecoder.readPktBody(layer, res, comp, precinct, cbInfo, nBytes);");
-            _output.WriteLine("}");
-            _output.WriteLine("");
-            _output.WriteLine("Expected Benefits:");
-            _output.WriteLine("- 5-10x faster packet header parsing");
-            _output.WriteLine("- O(1) packet length lookup instead of parsing");
-            _output.WriteLine("- Direct seeking in packet body reading");
-        }
-
-        [Fact]
-        public void TestPLTDataAvailability()
-        {
-            // Test that PLT data can be queried
-            var (_, pltData) = CreateMockDecoderWithPLT();
-
-            Assert.NotNull(pltData);
-            Assert.True(pltData.HasPacketLengths);
-            Assert.Equal(5, pltData.GetPacketCount(0));
-            
-            _output.WriteLine($"? PLT data available: {pltData.GetPacketCount(0)} packets");
-        }
-
-        [Fact]
-        public void TestGetPacketLengthFromPLT_PrivateMethod()
-        {
-            // Test the concept of getting packet length from PLT
-            var (_, pltData) = CreateMockDecoderWithPLT();
-            
-            var packets = pltData.GetPacketEntries(0);
-            int packetIndex = 2;
-            
-            var expectedLength = 1000; // Third packet
-            int actualLength = -1;
-            
-            var index = 0;
-            foreach (var packet in packets)
+            // Lossy coding does not reproduce the source exactly; only a lossless scenario can be checked against it.
+            if (scenario.StartsWith("lossless"))
             {
-                if (index == packetIndex)
-                {
-                    actualLength = packet.PacketLength;
-                    break;
-                }
-                index++;
+                Assert.True(a.GetComponent(0).Select(v => v - 128).SequenceEqual(comp),
+                    $"{scenario}: the PLT-enabled decode is not the encoded image");
             }
-
-            Assert.Equal(expectedLength, actualLength);
-            _output.WriteLine($"? Packet {packetIndex} length from PLT: {actualLength} bytes");
         }
-
-        #endregion
-
-        #region Performance Comparison Tests
-
-        [Fact]
-        public void TestReadPktHeadPerformance_WithPLT_Concept()
-        {
-            _output.WriteLine("Performance Test: readPktHead() with PLT");
-            _output.WriteLine("");
-            _output.WriteLine("Without PLT:");
-            _output.WriteLine("  - Parse tag trees for inclusion info");
-            _output.WriteLine("  - Parse tag trees for max bit-planes");
-            _output.WriteLine("  - Read variable-length code-block lengths");
-            _output.WriteLine("  - Time: ~1.0ms per packet");
-            _output.WriteLine("");
-            _output.WriteLine("With PLT:");
-            _output.WriteLine("  - Direct packet length lookup from PLT");
-            _output.WriteLine("  - Skip tag tree parsing");
-            _output.WriteLine("  - Time: ~0.1ms per packet");
-            _output.WriteLine("");
-            _output.WriteLine("Expected Speed-up: 10x faster");
-        }
-
-        [Fact]
-        public void TestReadPktBodyPerformance_WithPLT_Concept()
-        {
-            _output.WriteLine("Performance Test: readPktBody() with PLT");
-            _output.WriteLine("");
-            _output.WriteLine("Without PLT:");
-            _output.WriteLine("  - Seek to each code-block individually");
-            _output.WriteLine("  - Read length for each code-block");
-            _output.WriteLine("  - Multiple I/O operations");
-            _output.WriteLine("  - Time: ~0.5ms per packet");
-            _output.WriteLine("");
-            _output.WriteLine("With PLT:");
-            _output.WriteLine("  - Use pre-calculated packet length");
-            _output.WriteLine("  - Single seek to packet end");
-            _output.WriteLine("  - Optimized I/O");
-            _output.WriteLine("  - Time: ~0.05ms per packet");
-            _output.WriteLine("");
-            _output.WriteLine("Expected Speed-up: 10x faster");
-        }
-
-        #endregion
-
-        #region Use Case Tests
-
-        [Fact]
-        public void TestProgressiveTransmission_UseCaseWithPLT()
-        {
-            // Simulate progressive transmission scenario
-            _output.WriteLine("Use Case: Progressive Transmission with PLT");
-            _output.WriteLine("");
-            
-            var (_, pltData) = CreateMockDecoderWithPLT();
-            
-            // Client wants only first 3 quality layers
-            var targetLayers = new[] { 0, 1, 2 };
-            var totalPackets = pltData.GetPacketCount(0);
-            
-            var packets = pltData.GetPacketEntries(0);
-            int bytesNeeded = 0;
-            int index = 0;
-            
-            foreach (var packet in packets)
-            {
-                if (index < targetLayers.Length)
-                {
-                    bytesNeeded += packet.PacketLength;
-                }
-                index++;
-            }
-            
-            var totalBytes = pltData.GetTotalPacketLength(0);
-            var percentSaved = 100.0 * (1.0 - (double)bytesNeeded / totalBytes);
-            
-            _output.WriteLine($"Total packets: {totalPackets}");
-            _output.WriteLine($"Target layers: {targetLayers.Length}");
-            _output.WriteLine($"Bytes needed: {bytesNeeded:N0}");
-            _output.WriteLine($"Total bytes: {totalBytes:N0}");
-            _output.WriteLine($"Bandwidth saved: {percentSaved:F1}%");
-            _output.WriteLine("");
-            _output.WriteLine("? PLT enables efficient progressive transmission");
-        }
-
-        [Fact]
-        public void TestQualityLayerExtraction_UseCaseWithPLT()
-        {
-            // Simulate quality layer extraction
-            _output.WriteLine("Use Case: Quality Layer Extraction with PLT");
-            _output.WriteLine("");
-            
-            var (_, pltData) = CreateMockDecoderWithPLT();
-            
-            // Want to extract layers 0-3 for preview
-            long offsetToLayer3 = 0;
-            int layerCount = 0;
-            
-            foreach (var packet in pltData.GetPacketEntries(0))
-            {
-                if (layerCount < 4)
-                {
-                    offsetToLayer3 += packet.PacketLength;
-                }
-                layerCount++;
-            }
-            
-            _output.WriteLine($"Offset to layer 3: {offsetToLayer3:N0} bytes");
-            _output.WriteLine("");
-            _output.WriteLine("Without PLT:");
-            _output.WriteLine("  - Parse packets 0, 1, 2 sequentially");
-            _output.WriteLine("  - Time: ~3ms");
-            _output.WriteLine("");
-            _output.WriteLine("With PLT:");
-            _output.WriteLine("  - Direct seek to calculated offset");
-            _output.WriteLine("  - Time: ~0.3ms");
-            _output.WriteLine("");
-            _output.WriteLine("Expected Speed-up: 10x faster");
-        }
-
-        [Fact]
-        public void TestPartialDecoding_UseCaseWithPLT()
-        {
-            // Simulate partial decoding scenario
-            _output.WriteLine("Use Case: Partial Decoding with PLT");
-            _output.WriteLine("");
-            
-            var (_, pltData) = CreateMockDecoderWithPLT();
-            
-            // Decode only specific layers (0, 2, 4)
-            var targetLayers = new[] { 0, 2, 4 };
-            int targetBytes = 0;
-            
-            int layerIndex = 0;
-            foreach (var packet in pltData.GetPacketEntries(0))
-            {
-                if (Array.IndexOf(targetLayers, layerIndex) >= 0)
-                {
-                    targetBytes += packet.PacketLength;
-                }
-                layerIndex++;
-            }
-            
-            var totalBytes = pltData.GetTotalPacketLength(0);
-            var percentSkipped = 100.0 * (1.0 - (double)targetBytes / totalBytes);
-            
-            _output.WriteLine($"Target layers: {string.Join(", ", targetLayers)}");
-            _output.WriteLine($"Target bytes: {targetBytes:N0}");
-            _output.WriteLine($"Total bytes: {totalBytes:N0}");
-            _output.WriteLine($"Data skipped: {percentSkipped:F1}%");
-            _output.WriteLine("");
-            _output.WriteLine("? PLT enables efficient packet skipping");
-        }
-
-        #endregion
-
-        #region Integration Verification Tests
-
-        [Fact]
-        public void TestPLTIntegrationInReadPktHead()
-        {
-            // Verify the PLT integration points in readPktHead
-            _output.WriteLine("PLT Integration Point: readPktHead()");
-            _output.WriteLine("");
-            _output.WriteLine("Code Flow:");
-            _output.WriteLine("1. Check if usePLTFastPath && !pph");
-            _output.WriteLine("2. Call GetPacketLengthFromPLT(tIdx, currentPacketIndex)");
-            _output.WriteLine("3. If pktLength > 0:");
-            _output.WriteLine("   a. Log PLT fast-path usage");
-            _output.WriteLine("   b. Increment currentPacketIndex");
-            _output.WriteLine("   c. Continue with normal parsing (for now)");
-            _output.WriteLine("");
-            _output.WriteLine("Future Enhancement:");
-            _output.WriteLine("- Direct seek using PLT length");
-            _output.WriteLine("- Skip tag tree parsing entirely");
-        }
-
-        [Fact]
-        public void TestPLTIntegrationInReadPktBody()
-        {
-            // Verify the PLT integration points in readPktBody
-            _output.WriteLine("PLT Integration Point: readPktBody()");
-            _output.WriteLine("");
-            _output.WriteLine("Code Flow:");
-            _output.WriteLine("1. Check if usePLTFastPath && cblks != null");
-            _output.WriteLine("2. For each code-block:");
-            _output.WriteLine("   a. ccb.off[l] = curOff");
-            _output.WriteLine("   b. curOff += ccb.len[l] (length from header)");
-            _output.WriteLine("   c. Check truncation conditions");
-            _output.WriteLine("3. Seek to end of packet: ehs.seek(curOff)");
-            _output.WriteLine("");
-            _output.WriteLine("Optimization:");
-            _output.WriteLine("- Single seek instead of multiple seeks");
-            _output.WriteLine("- No individual code-block reads");
-            _output.WriteLine("- Much faster for packets with many code-blocks");
-        }
-
-        [Fact]
-        public void TestPLTInitializationInConstructor()
-        {
-            // Verify PLT is initialized in constructor
-            _output.WriteLine("PLT Initialization:");
-            _output.WriteLine("");
-            _output.WriteLine("Constructor:");
-            _output.WriteLine("  this.pltData = hd.GetPLTData();");
-            _output.WriteLine("  this.usePLTFastPath = (pltData != null && pltData.HasPacketLengths);");
-            _output.WriteLine("  this.currentPacketIndex = 0;");
-            _output.WriteLine("");
-            _output.WriteLine("restart() method:");
-            _output.WriteLine("  currentPacketIndex = 0;");
-            _output.WriteLine("  usePLTFastPath = (pltData != null && ");
-            _output.WriteLine("                    pltData.HasPacketLengths && ");
-            _output.WriteLine("                    pltData.GetPacketCount(tIdx) > 0);");
-            _output.WriteLine("");
-            _output.WriteLine("? PLT state properly maintained per tile");
-        }
-
-        #endregion
-
-        #region Expected Performance Metrics
-
-        [Fact]
-        public void TestExpectedPerformanceMetrics()
-        {
-            _output.WriteLine("Expected Performance Metrics (with PLT):");
-            _output.WriteLine("");
-            _output.WriteLine("??????????????????????????????????????????????????????????????????????????");
-            _output.WriteLine("? Operation                   ? Without PLT  ? With PLT    ? Speed-up    ?");
-            _output.WriteLine("??????????????????????????????????????????????????????????????????????????");
-            _output.WriteLine("? Parse packet header         ? 1.0 ms       ? 0.1 ms      ? 10x         ?");
-            _output.WriteLine("? Skip to layer 5 (of 10)     ? 5.0 ms       ? 0.5 ms      ? 10x         ?");
-            _output.WriteLine("? Decode layer range 0-5      ? 10 ms        ? 1.5 ms      ? 7x          ?");
-            _output.WriteLine("? Random packet access        ? O(n)         ? O(1)        ? Instant     ?");
-            _output.WriteLine("? Read packet body            ? 0.5 ms       ? 0.05 ms     ? 10x         ?");
-            _output.WriteLine("??????????????????????????????????????????????????????????????????????????");
-            _output.WriteLine("");
-            _output.WriteLine("Overall Expected Improvement: 5-10x faster packet operations");
-        }
-
-        #endregion
-
-        #region Documentation Tests
-
-        [Fact]
-        public void TestDocumentationExample_BasicUsage()
-        {
-            _output.WriteLine("Documentation: Basic PLT Usage in PktDecoder");
-            _output.WriteLine("");
-            _output.WriteLine("```csharp");
-            _output.WriteLine("// Create decoder (PLT data from HeaderDecoder)");
-            _output.WriteLine("var pktDecoder = new PktDecoder(decSpec, hd, ehs, src, isTruncMode, maxCB);");
-            _output.WriteLine("");
-            _output.WriteLine("// Check if PLT is available");
-            _output.WriteLine("if (pktDecoder.SupportsFastPacketAccess())");
-            _output.WriteLine("{");
-            _output.WriteLine("    Console.WriteLine(\"PLT fast-path enabled!\");");
-            _output.WriteLine("}");
-            _output.WriteLine("");
-            _output.WriteLine("// Read packet (PLT used automatically if available)");
-            _output.WriteLine("pktDecoder.readPktHead(layer, res, comp, precinct, cbInfo, nBytes);");
-            _output.WriteLine("pktDecoder.readPktBody(layer, res, comp, precinct, cbInfo, nBytes);");
-            _output.WriteLine("```");
-        }
-
-        [Fact]
-        public void TestDocumentationExample_ProgressiveDecoding()
-        {
-            _output.WriteLine("Documentation: Progressive Decoding with PLT");
-            _output.WriteLine("");
-            _output.WriteLine("```csharp");
-            _output.WriteLine("// Decode only first 3 quality layers");
-            _output.WriteLine("for (int layer = 0; layer < 3; layer++)");
-            _output.WriteLine("{");
-            _output.WriteLine("    // With PLT, packet lengths are known upfront");
-            _output.WriteLine("    // Decoder can skip unnecessary packets efficiently");
-            _output.WriteLine("    pktDecoder.readPktHead(layer, res, comp, precinct, cbInfo, nBytes);");
-            _output.WriteLine("    pktDecoder.readPktBody(layer, res, comp, precinct, cbInfo, nBytes);");
-            _output.WriteLine("}");
-            _output.WriteLine("");
-            _output.WriteLine("// Result: Much faster than parsing all layers");
-            _output.WriteLine("```");
-        }
-
-        #endregion
-
-        #region Benchmark Simulation
-
-        [Fact]
-        public void TestBenchmarkSimulation_100Packets()
-        {
-            _output.WriteLine("Benchmark Simulation: Processing 100 Packets");
-            _output.WriteLine("");
-            
-            // Simulate processing 100 packets
-            var packetCount = 100;
-            
-            // Without PLT: ~1ms per packet for header + 0.5ms for body
-            var withoutPLT = packetCount * (1.0 + 0.5);
-            
-            // With PLT: ~0.1ms per packet for header + 0.05ms for body
-            var withPLT = packetCount * (0.1 + 0.05);
-            
-            var speedup = withoutPLT / withPLT;
-            
-            _output.WriteLine($"Packets to process: {packetCount}");
-            _output.WriteLine($"Without PLT: {withoutPLT:F1}ms");
-            _output.WriteLine($"With PLT: {withPLT:F1}ms");
-            _output.WriteLine($"Speed-up: {speedup:F1}x");
-            _output.WriteLine($"Time saved: {(withoutPLT - withPLT):F1}ms");
-            
-            Assert.True(speedup >= 5.0, "Should be at least 5x faster with PLT");
-            Assert.True(speedup <= 20.0, "Speed-up should be realistic (< 20x)");
-        }
-
-        #endregion
-
-        #region Success Criteria Validation
-
-        [Fact]
-        public void TestSuccessCriteria()
-        {
-            _output.WriteLine("Phase 2 Success Criteria:");
-            _output.WriteLine("");
-            _output.WriteLine("? SupportsFastPacketAccess() API method implemented");
-            _output.WriteLine("? GetPacketLengthFromPLT() helper method implemented");
-            _output.WriteLine("? readPktHead() enhanced with PLT fast-path check");
-            _output.WriteLine("? readPktBody() enhanced with PLT seeking optimization");
-            _output.WriteLine("? PLT data initialized in constructor");
-            _output.WriteLine("? PLT state reset in restart() method");
-            _output.WriteLine("? currentPacketIndex tracked per tile");
-            _output.WriteLine("? Graceful fallback if PLT unavailable");
-            _output.WriteLine("? Backward compatibility maintained (100%)");
-            _output.WriteLine("");
-            _output.WriteLine("Expected Results:");
-            _output.WriteLine("• 5-10x faster packet parsing");
-            _output.WriteLine("• O(1) packet length lookup");
-            _output.WriteLine("• Efficient progressive transmission");
-            _output.WriteLine("• Fast quality layer extraction");
-            _output.WriteLine("• Optimized partial decoding");
-        }
-
-        #endregion
     }
 }
